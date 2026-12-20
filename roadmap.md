@@ -6,11 +6,12 @@
 - [x] Verify scientific rules, desktop/mobile interactions and downloads.
 - [x] Faster Gemini streaming, live preview, local saving across reloads and project reset.
 - [x] Overleaf-grade compiler, editor toolbar and autocomplete, preview zoom, log and sync, image uploads.
-- [ ] Sign-in (email + password) with header menu; guest mode stays; offer to move the local project to the cloud after sign-in.
-- [ ] Profiles with display name and profile picture.
-- [ ] Cloud projects: auto-save (1500 ms), status badge, project switcher (new, rename, delete).
-- [ ] Keep the Gemini key saved in this browser only (never in the cloud).
+- [x] Sign-in (email + password) with header menu; guest mode stays; offer to move the local project to the cloud after sign-in.
+- [x] Profiles with display name and profile picture.
+- [x] Cloud projects: auto-save (1500 ms), status badge, project switcher (new, rename, delete).
+- [x] Keep the Gemini key saved in this browser only (never in the cloud).
 - [x] Tests for sign-in messages, cloud sync decisions and the browser-only Gemini key.
+- [ ] Import existing accounts and cloud projects from the previous app (waits on an export from the user).
 
 ## Boundaries
 
