@@ -1,0 +1,14 @@
+[
+  {"capability": "code", "source": "github:momoaws/molatex1 (TanStack Start, Lovable template)", "outcome": "migrate", "status": "in_progress", "next_action": "copy source, build, run tests"},
+  {"capability": "schema", "source": "drizzle/migrations/0000_create_profiles_and_projects.sql (profiles, projects)", "outcome": "migrate", "status": "pending", "next_action": "apply to Lovable Cloud"},
+  {"capability": "records", "source": "source Lovable Cloud database (no export in repository)", "outcome": "migrate", "status": "pending", "next_action": "user provides CSV/JSON export of profiles and projects, or skips"},
+  {"capability": "auth identities", "source": "source Lovable Cloud email + password accounts (no export in repository)", "outcome": "migrate", "status": "pending", "next_action": "user provides user export (emails, original IDs), or skips"},
+  {"capability": "authorization", "source": "row-level policies: each user reads and writes only their own profile and projects", "outcome": "migrate", "status": "pending", "next_action": "apply with schema, verify a second user cannot read"},
+  {"capability": "uploaded file bytes", "source": "none (images and avatars are stored inline as data URLs in rows)", "outcome": "not_applicable", "status": "verified", "next_action": null},
+  {"capability": "external providers: Gemini (visitor-provided key, browser call)", "source": "src/services/gemini.ts", "outcome": "preserve", "status": "migrated_unverified", "next_action": "live request needs a visitor-provided Gemini key"},
+  {"capability": "external providers: Crossref (public API, browser call)", "source": "src/services/citations.ts", "outcome": "preserve", "status": "migrated_unverified", "next_action": "not exercised live"},
+  {"capability": "public endpoints, callbacks, webhooks, schedules", "source": "none", "outcome": "not_applicable", "status": "verified", "next_action": null},
+  {"capability": "secrets", "source": "none (only public backend values in .env, replaced by this project's own)", "outcome": "not_applicable", "status": "verified", "next_action": null},
+  {"capability": "cutover", "source": "https://molatex1.lovable.app (old published app)", "outcome": "user decision", "status": "pending", "next_action": "user publishes this project when ready"},
+  {"capability": "verification", "source": "tests + running app", "outcome": "pending", "status": "pending", "next_action": "run tests, exercise sign-up, save, reload, second user"}
+]

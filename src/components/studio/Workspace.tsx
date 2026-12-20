@@ -1,0 +1,892 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronDown,
+  Cloud,
+  CloudAlert,
+  CloudOff,
+  LoaderCircle,
+  FileCode2,
+  PanelLeft,
+  Sparkles,
+  ShieldCheck,
+  ArrowUpRight,
+  MessageSquare,
+} from "lucide-react";
+import { EditorView } from "@codemirror/view";
+import { Toaster, toast } from "sonner";
+import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from "@/components/ui/resizable";
+import { EditorPane } from "./EditorPane";
+import { PreviewPane, type SourceLocation } from "./PreviewPane";
+import { Sidebar, StudioLogo } from "./Sidebar";
+import { ChatPane } from "./ChatPane";
+import { StudioDialogs } from "./StudioDialogs";
+import { MathFonts } from "./MathFonts";
+import { AccountDialogs, AccountMenu, type AccountDialog } from "./AccountDialogs";
+import { useCloud } from "./useCloud";
+import { useAuth } from "@/hooks/use-auth";
+import type { ProjectData } from "@/services/cloud";
+import { collectLabels, compileProject, parseOutline } from "@/services/compiler";
+import { parseBib } from "@/services/bibliography";
+import {
+  MAX_IMAGE_BYTES,
+  dataUrlToBlob,
+  figureSnippet,
+  imageSignature,
+  isImageDataUrl,
+  isImageFile,
+  readImageFile,
+  safeImageName,
+} from "@/services/assets";
+import { starterFiles, introductionOriginal, introductionImproved } from "@/services/starter";
+import {
+  applyDiff,
+  streamGemini,
+  type Message,
+  type ProposedDiff,
+  type ImageInput,
+} from "@/services/gemini";
+import { toBibTex, type LiteratureResult } from "@/services/citations";
+import { importProject, exportProject, deliverFile } from "@/services/project";
+import {
+  clearWorkspace,
+  loadGeminiConfig,
+  loadLayout,
+  loadWorkspace,
+  saveAssets,
+  saveGeminiConfig,
+  saveLayout,
+  saveWorkspace,
+} from "@/services/workspace-storage";
+
+const DEFAULT_TITLE = "Neues Projekt";
+const DEFAULT_MODE = "Gutachter (Streng)";
+
+const exampleDiff: ProposedDiff = {
+  file: "main.tex",
+  title: "Einleitung präzisieren",
+  original: introductionOriginal,
+  replacement: introductionImproved,
+  reason:
+    "Ein konkreterer Einstieg verbindet den wissenschaftlichen Kontext mit deiner Forschungsfrage. Dies ist ein Beispielvorschlag, keine KI-generierte Antwort.",
+};
+
+export default function Workspace() {
+  // Read synchronously (this component only renders in the browser) so the editor
+  // mounts with the saved project instead of the starter files.
+  const [saved] = useState(loadWorkspace);
+  const [savedLayout] = useState(loadLayout);
+  const [files, setFiles] = useState<Record<string, string>>(
+    () => saved?.files ?? { ...starterFiles },
+  );
+  const [active, setActive] = useState(saved?.active ?? "main.tex");
+  const [title, setTitle] = useState(saved?.title ?? DEFAULT_TITLE);
+  const [sidebarTab, setSidebarTab] = useState("Dateien");
+  const [mobileTab, setMobileTab] = useState("Editor & KI");
+  const [sidebar, setSidebar] = useState(savedLayout.sidebar);
+  const [dock, setDock] = useState<"bottom" | "right">(savedLayout.dock);
+  const [swapped, setSwapped] = useState(savedLayout.swapped);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [dialog, setDialog] = useState<string | null>(null);
+  // Images reach the preview as short blob URLs, so recompiling never copies megabytes of image data.
+  const assetUrls = useRef(new Map<string, { data: string; url: string }>());
+  const build = useCallback(
+    (source: Record<string, string>) =>
+      compileProject(source, {
+        assetUrl: (name) => {
+          const data = source[name];
+          if (!isImageDataUrl(data)) return undefined;
+          const cached = assetUrls.current.get(name);
+          if (cached?.data === data) return cached.url;
+          if (cached) URL.revokeObjectURL(cached.url);
+          try {
+            const url = URL.createObjectURL(dataUrlToBlob(data));
+            assetUrls.current.set(name, { data, url });
+            return url;
+          } catch {
+            return undefined;
+          }
+        },
+      }),
+    [],
+  );
+  const [compiled, setCompiled] = useState(() => build(files));
+  const [previewFocus, setPreviewFocus] = useState<(SourceLocation & { nonce: number }) | null>(
+    null,
+  );
+  const [dirty, setDirty] = useState(false);
+  const [selected, setSelected] = useState("");
+  const [chatSelection, setChatSelection] = useState("");
+  const [context, setContext] = useState(["main.tex", "references.bib"]);
+  const [mode, setMode] = useState(saved?.mode ?? DEFAULT_MODE);
+  const [messages, setMessages] = useState<Message[]>(saved?.messages ?? []);
+  const [busy, setBusy] = useState(false);
+  const [gemini] = useState(loadGeminiConfig);
+  const [apiKey, setApiKey] = useState(gemini.apiKey);
+  const [model, setModel] = useState(gemini.model);
+  const [accountDialog, setAccountDialog] = useState<AccountDialog>(null);
+  const [literatureQuery, setLiteratureQuery] = useState("");
+  const [compact, setCompact] = useState(false);
+  const editor = useRef<EditorView | null>(null);
+  const abort = useRef<AbortController | null>(null);
+  const importInput = useRef<HTMLInputElement>(null);
+  const pendingJump = useRef<SourceLocation | null>(null);
+  const storageOk = useRef({ text: true, images: true });
+  const filesRef = useRef(files);
+  filesRef.current = files;
+
+  // Image URLs are not revoked here: the rendered preview still points at them until the page closes.
+  useEffect(() => () => abort.current?.abort(), []);
+
+  // Persist layout settings
+  useEffect(() => {
+    saveLayout({ dock, swapped, sidebar });
+  }, [dock, swapped, sidebar]);
+
+  // Persist files, active file, title, mode & chat history on every change
+  useEffect(() => {
+    const ok = saveWorkspace({ files, active, title, messages, mode });
+    if (!ok && storageOk.current.text)
+      toast.warning("Der Browser konnte das Projekt nicht lokal speichern. Bitte als ZIP exportieren.");
+    storageOk.current.text = ok;
+  }, [files, active, title, messages, mode]);
+
+  // Persist uploaded images separately, only when one is added, replaced or removed
+  const images = imageSignature(files);
+  useEffect(() => {
+    const ok = saveAssets(filesRef.current);
+    if (!ok && storageOk.current.images)
+      toast.warning(
+        "Die Bilder sind zu groß für den lokalen Speicher und gehen beim Neuladen verloren. Bitte als ZIP exportieren.",
+      );
+    storageOk.current.images = ok;
+  }, [images]);
+
+  // Auto-compile live preview on edit (debounced 400ms)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setCompiled(build(files));
+      setDirty(false);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [files, build]);
+
+  // Replaces the open project (cloud project opened, new project, ZIP import, reset).
+  const applyProject = useCallback(
+    (project: ProjectData) => {
+      abort.current?.abort();
+      filesRef.current = project.files;
+      setFiles(project.files);
+      setActive(project.active);
+      setContext(
+        [project.active, "references.bib"].filter(
+          (name, index, list) => project.files[name] !== undefined && list.indexOf(name) === index,
+        ),
+      );
+      setTitle(project.title);
+      setMessages(project.messages);
+      setCompiled(build(project.files));
+      setDirty(false);
+      setSelected("");
+      setChatSelection("");
+    },
+    [build],
+  );
+  const { user, ready: authReady } = useAuth();
+  const projectData = useMemo(
+    () => ({ title, files, active, messages }),
+    [title, files, active, messages],
+  );
+  const cloud = useCloud({ user, data: projectData, apply: applyProject });
+
+  const compile = useCallback(() => {
+    setCompiled(build(filesRef.current));
+    setDirty(false);
+  }, [build]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 899px)");
+    const sync = () => setCompact(media.matches);
+    sync();
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, []);
+
+  useEffect(() => {
+    const keydown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        compile();
+        toast.success("Browser-Vorschau aktualisiert");
+      }
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, [compile]);
+
+  const outline = useMemo(() => parseOutline(files), [files]);
+  const labels = useMemo(() => collectLabels(files), [files]);
+  const bibText = Object.entries(files)
+    .filter(([name]) => name.endsWith(".bib"))
+    .map(([, text]) => text)
+    .join("\n");
+  const citeOptions = useMemo(
+    () =>
+      parseBib(bibText).map((entry) => ({
+        key: entry.key,
+        detail: [entry.fields["author"]?.split(/\s+and\s+/i)[0]?.split(",")[0], entry.fields["year"]]
+          .filter(Boolean)
+          .join(" "),
+      })),
+    [bibText],
+  );
+  const editorVisible = !compact || mobileTab === "Editor & KI";
+
+  const updateFiles = (next: Record<string, string>) => {
+    setFiles(next);
+    setDirty(true);
+  };
+
+  const onFile = (name: string) => {
+    setActive(name);
+    setContext([
+      name,
+      ...(name !== "references.bib" && files["references.bib"] !== undefined
+        ? ["references.bib"]
+        : []),
+    ]);
+    setSelected("");
+    setMobileTab("Editor & KI");
+  };
+
+  const reveal = (view: EditorView, line: number) => {
+    const target = view.state.doc.line(Math.max(1, Math.min(line, view.state.doc.lines)));
+    view.dispatch({
+      selection: { anchor: target.from, head: target.to },
+      effects: EditorView.scrollIntoView(target.from, { y: "center" }),
+    });
+    view.focus();
+  };
+
+  const jumpTo = (location: SourceLocation) => {
+    if (files[location.file] === undefined || isImageFile(location.file)) return;
+    if (active === location.file && editorVisible && editor.current)
+      reveal(editor.current, location.line);
+    else {
+      pendingJump.current = location;
+      onFile(location.file);
+    }
+  };
+
+  const onView = (view: EditorView) => {
+    editor.current = view;
+    if (pendingJump.current) {
+      const location = pendingJump.current;
+      pendingJump.current = null;
+      reveal(view, location.line);
+    }
+  };
+
+  const uploadImages = async (list: File[]) => {
+    const added: Record<string, string> = {};
+    for (const file of list) {
+      if (!isImageFile(file.name)) {
+        toast.error(`${file.name}: Nur PNG, JPG, SVG oder WebP werden unterstützt.`);
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        toast.error(`${file.name} ist größer als 2 MB. Bitte verkleinern.`);
+        continue;
+      }
+      try {
+        const name = safeImageName(file.name, { ...filesRef.current, ...added });
+        added[name] = await readImageFile(file);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "Bild konnte nicht gelesen werden.");
+      }
+    }
+    const names = Object.keys(added);
+    if (!names.length) return;
+    updateFiles({ ...filesRef.current, ...added });
+    toast.success(names.length === 1 ? `${names[0]} hochgeladen` : `${names.length} Bilder hochgeladen`);
+  };
+
+  const insertImage = (name: string) => {
+    const snippet = figureSnippet(name);
+    const target = active.endsWith(".tex") ? active : "main.tex";
+    const view = editor.current;
+    if (target === active && editorVisible && view) {
+      const line = view.state.doc.lineAt(view.state.selection.main.head);
+      view.dispatch({
+        changes: { from: line.to, insert: `\n${snippet.trimEnd()}` },
+        selection: { anchor: line.to + 1 },
+        scrollIntoView: true,
+        userEvent: "input",
+      });
+      view.focus();
+    } else {
+      const content = filesRef.current[target] ?? "";
+      const end = content.indexOf("\\end{document}");
+      const position = end >= 0 ? end : content.length;
+      updateFiles({
+        ...filesRef.current,
+        [target]: `${content.slice(0, position)}${snippet}\n${content.slice(position)}`,
+      });
+      pendingJump.current = { file: target, line: content.slice(0, position).split("\n").length };
+      onFile(target);
+    }
+    toast.success(`Abbildung mit ${name} eingefügt`);
+  };
+
+  const deleteImage = (name: string) => {
+    updateFiles(Object.fromEntries(Object.entries(filesRef.current).filter(([n]) => n !== name)));
+    toast.success(`${name} gelöscht`);
+  };
+
+  const apply = (diff: ProposedDiff): boolean => {
+    try {
+      const next = applyDiff(filesRef.current, diff);
+      updateFiles(next);
+      setCompiled(build(next));
+      setDirty(false);
+      toast.success("Änderung übernommen");
+      return true;
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Änderung konnte nicht übernommen werden.",
+      );
+      return false;
+    }
+  };
+
+  const openLiterature = (query: string) => {
+    setLiteratureQuery(query);
+    setSidebarTab("Literatur");
+    setSidebar(true);
+    setMobileTab("Dateien");
+    setDialog(null);
+  };
+
+  const send = async (text: string, image: ImageInput | null) => {
+    if (busy) return;
+    if (!apiKey || !model) {
+      setDialog("settings");
+      return;
+    }
+    const history: Message[] = [...messages, { role: "user", content: text }];
+    const next: Message[] = [...history, { role: "assistant", content: "" }];
+    setMessages(next);
+    setBusy(true);
+    setChatOpen(true);
+    setMobileTab("Editor & KI");
+    const controller = new AbortController();
+    abort.current = controller;
+    try {
+      await streamGemini({
+        apiKey,
+        model,
+        mode,
+        messages: history,
+        files: Object.fromEntries(
+          context
+            .filter((name) => files[name] !== undefined)
+            .map((name) => [name, files[name] ?? ""]),
+        ),
+        image,
+        signal: controller.signal,
+        onToken: (content) => setMessages([...history, { role: "assistant", content }]),
+      });
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") toast.info("Antwort gestoppt");
+      else {
+        const message = error instanceof Error ? error.message : "KI-Anfrage fehlgeschlagen.";
+        toast.error(message);
+        setMessages((prev) =>
+          prev.map((m, index) =>
+            index === prev.length - 1
+              ? { ...m, content: m.content ? `${m.content}\n\n[Verbindung unterbrochen]` : message }
+              : m,
+          ),
+        );
+      }
+    } finally {
+      setBusy(false);
+      abort.current = null;
+    }
+  };
+
+  const exportZip = async () => {
+    try {
+      const blob = await exportProject(files, messages);
+      await deliverFile(blob, `${title.replace(/[^\p{L}\p{N}_-]+/gu, "-") || "projekt"}.zip`);
+    } catch {
+      toast.error("Export fehlgeschlagen. Bitte erneut versuchen.");
+    }
+  };
+
+  const addCitation = (item: LiteratureResult) => {
+    const { key, entry } = toBibTex(item, files["references.bib"] ?? "");
+    const next: Record<string, string> = {
+      ...files,
+      "references.bib": `${files["references.bib"] ?? ""}\n\n${entry}`,
+    };
+    const target = active.endsWith(".tex") ? active : "main.tex";
+    const content = next[target] ?? "";
+    const position =
+      target === active && editor.current
+        ? editor.current.state.selection.main.head
+        : content.indexOf("\\end{document}") >= 0
+          ? content.indexOf("\\end{document}")
+          : content.length;
+    next[target] = `${content.slice(0, position)}\\cite{${key}}${content.slice(position)}`;
+    updateFiles(next);
+    toast.success(`Quelle ${key} eingefügt`);
+  };
+
+  const tool = (value: string) => {
+    if (value === "import") importInput.current?.click();
+    else setDialog(value);
+  };
+
+  const editorPane = (
+    <EditorPane
+      key={active}
+      file={active}
+      content={files[active] ?? ""}
+      onChange={(value) => updateFiles({ ...filesRef.current, [active]: value })}
+      onView={onView}
+      selected={selected}
+      onSelection={setSelected}
+      dock={dock}
+      onDock={() => {
+        setDock(dock === "bottom" ? "right" : "bottom");
+        setChatOpen(true);
+      }}
+      onSwap={() => setSwapped(!swapped)}
+      onTool={tool}
+      onSendSelection={() => {
+        setChatSelection(selected);
+        setChatOpen(true);
+      }}
+      onSidebar={() => setSidebar(true)}
+      sidebarHidden={!sidebar}
+      dirty={dirty}
+      citeOptions={citeOptions}
+      labels={labels}
+      onShowInPreview={(line) => {
+        setPreviewFocus({ file: active, line, nonce: Date.now() });
+        if (compact) setMobileTab("Vorschau");
+      }}
+    />
+  );
+
+  const chatPane = (
+    <ChatPane
+      files={files}
+      context={context}
+      onContext={(name) =>
+        setContext((prev) =>
+          prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name],
+        )
+      }
+      messages={messages}
+      example={files["main.tex"]?.includes(introductionOriginal) ? exampleDiff : null}
+      mode={mode}
+      onMode={setMode}
+      busy={busy}
+      onSend={(text, image) => void send(text, image)}
+      onStop={() => abort.current?.abort()}
+      onApply={apply}
+      onCrossref={openLiterature}
+      onCollapse={() => setChatOpen(false)}
+      apiReady={Boolean(apiKey && model)}
+      onSettings={() => setDialog("settings")}
+      selection={chatSelection}
+    />
+  );
+
+  const previewPane = (
+    <PreviewPane
+      document={compiled}
+      dirty={dirty}
+      onJump={jumpTo}
+      focus={previewFocus}
+      onCompile={() => {
+        compile();
+        toast.success("Browser-Vorschau aktualisiert");
+      }}
+      onCheck={() => {
+        setCompiled(build(filesRef.current));
+        setDialog("layout");
+      }}
+    />
+  );
+
+  const centerPane = (
+    <div className="center-column">
+      {chatOpen && dock === "bottom" ? (
+        <ResizablePanelGroup
+          orientation="vertical"
+          resizeTargetMinimumSize={{ coarse: 24, fine: 8 }}
+        >
+          <ResizablePanel defaultSize="61%" minSize="25%">
+            {editorPane}
+          </ResizablePanel>
+          <ResizableHandle withHandle className="studio-resizer vertical" />
+          <ResizablePanel defaultSize="39%" minSize="24%">
+            {chatPane}
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      ) : (
+        editorPane
+      )}
+      {!chatOpen && (
+        <button className="reopen-chat" onClick={() => setChatOpen(true)}>
+          <Sparkles size={13} />
+          KI-Assistent öffnen
+          <ChevronDown size={12} />
+        </button>
+      )}
+    </div>
+  );
+
+  const sidebarPane = (
+    <Sidebar
+      key={literatureQuery}
+      title={title}
+      onTitle={setTitle}
+      tab={sidebarTab}
+      onTab={setSidebarTab}
+      files={files}
+      active={active}
+      onFile={onFile}
+      outline={outline}
+      onJump={jumpTo}
+      onSettings={() => setDialog("settings")}
+      onCollapse={() => {
+        setSidebar(false);
+        setMobileTab("Editor & KI");
+      }}
+      onShare={() => setDialog("share")}
+      onNewFile={() => setDialog("newfile")}
+      onAddCitation={addCitation}
+      onUploadImages={(list) => void uploadImages(list)}
+      onInsertImage={insertImage}
+      onDeleteImage={deleteImage}
+      messages={messages}
+      literatureQuery={literatureQuery}
+    />
+  );
+
+  const workspacePanels = (
+    <ResizablePanelGroup orientation="horizontal" resizeTargetMinimumSize={{ coarse: 24, fine: 8 }}>
+      {swapped ? (
+        <>
+          <ResizablePanel id="preview" defaultSize="48%" minSize="25%">
+            {previewPane}
+          </ResizablePanel>
+          <ResizableHandle withHandle className="studio-resizer" />
+          <ResizablePanel id="editor" defaultSize="52%" minSize="25%">
+            {centerPane}
+          </ResizablePanel>
+        </>
+      ) : (
+        <>
+          <ResizablePanel id="editor" defaultSize="52%" minSize="25%">
+            {centerPane}
+          </ResizablePanel>
+          <ResizableHandle withHandle className="studio-resizer" />
+          <ResizablePanel id="preview" defaultSize="48%" minSize="25%">
+            {previewPane}
+          </ResizablePanel>
+        </>
+      )}
+      {dock === "right" && chatOpen && (
+        <>
+          <ResizableHandle withHandle className="studio-resizer" />
+          <ResizablePanel id="chat" defaultSize="30%" minSize="22%">
+            {chatPane}
+          </ResizablePanel>
+        </>
+      )}
+    </ResizablePanelGroup>
+  );
+
+  return (
+    <div className="studio-app" data-testid="studio-ready">
+      <MathFonts />
+      <header className="app-header">
+        <div className="header-wordmark">
+          <StudioLogo small />
+          <strong>LaTeX AI Studio</strong>
+          <span className="version-label">BETA</span>
+        </div>
+        <div className="header-project">
+          <span className="header-slash">/</span>
+          {user ? (
+            <button
+              className="header-project-switch"
+              title="Projekt wechseln"
+              onClick={() => setAccountDialog("projects")}
+            >
+              <FileCode2 size={13} />
+              <span>{title}</span>
+              <ChevronDown size={11} />
+            </button>
+          ) : (
+            <>
+              <FileCode2 size={13} />
+              <span>{title}</span>
+              <ChevronDown size={11} />
+            </>
+          )}
+        </div>
+        <div className="header-actions">
+          <span className="session-note" role="status">
+            {cloud.status === "saving" ? (
+              <>
+                <LoaderCircle size={13} className="animate-spin" />
+                Speichert…
+              </>
+            ) : cloud.status === "saved" ? (
+              <>
+                <Cloud size={13} />
+                In Cloud gespeichert
+              </>
+            ) : cloud.status === "error" ? (
+              <>
+                <CloudAlert size={13} />
+                Cloud nicht erreichbar · lokal gespeichert
+              </>
+            ) : (
+              <>
+                <CloudOff size={13} />
+                Lokal gespeichert
+              </>
+            )}
+          </span>
+          <button className="privacy-button" onClick={() => setDialog("settings")}>
+            <ShieldCheck size={13} />
+            <span>BYOK</span>
+            <span className={apiKey ? "online-dot" : "offline-dot"} />
+          </button>
+          <button className="header-share" onClick={() => setDialog("share")}>
+            Exportieren
+            <ArrowUpRight size={12} />
+          </button>
+          <AccountMenu
+            user={user}
+            ready={authReady}
+            profile={cloud.profile}
+            onOpen={setAccountDialog}
+            onSignOut={() => void cloud.signOut()}
+          />
+        </div>
+      </header>
+      <nav className="mobile-tabs" aria-label="Arbeitsbereich">
+        {["Dateien", "Editor & KI", "Vorschau"].map((tab) => (
+          <button
+            key={tab}
+            className={mobileTab === tab ? "active" : ""}
+            onClick={() => setMobileTab(tab)}
+          >
+            {tab === "Dateien" ? (
+              <PanelLeft size={14} />
+            ) : tab === "Vorschau" ? (
+              <FileCode2 size={14} />
+            ) : (
+              <Sparkles size={14} />
+            )}
+            <span>{tab}</span>
+          </button>
+        ))}
+      </nav>
+      <main className="workspace-layout">
+        {!compact ? (
+          <div className="desktop-workspace">
+            <ResizablePanelGroup
+              orientation="horizontal"
+              resizeTargetMinimumSize={{ coarse: 24, fine: 8 }}
+            >
+              {sidebar && (
+                <>
+                  <ResizablePanel defaultSize="19%" minSize="15%" maxSize="28%">
+                    {sidebarPane}
+                  </ResizablePanel>
+                  <ResizableHandle className="studio-resizer sidebar-resizer" />
+                </>
+              )}
+              <ResizablePanel defaultSize={sidebar ? "81%" : "100%"} minSize="65%">
+                {workspacePanels}
+              </ResizablePanel>
+            </ResizablePanelGroup>
+          </div>
+        ) : (
+          <div className="mobile-workspace">
+            <div
+              className="mobile-files"
+              style={{ display: mobileTab === "Dateien" ? "block" : "none" }}
+            >
+              {mobileTab === "Dateien" && sidebarPane}
+            </div>
+            <div
+              className="mobile-editor"
+              style={{ display: mobileTab === "Editor & KI" ? "flex" : "none" }}
+            >
+              {mobileTab === "Editor & KI" && (
+                <>
+                  <div className="mobile-code">{editorPane}</div>
+                  {chatOpen ? (
+                    <div className="mobile-chat">{chatPane}</div>
+                  ) : (
+                    <button className="reopen-chat" onClick={() => setChatOpen(true)}>
+                      <MessageSquare size={14} />
+                      KI-Assistent öffnen
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+            <div
+              className="mobile-preview"
+              style={{ display: mobileTab === "Vorschau" ? "block" : "none" }}
+            >
+              {mobileTab === "Vorschau" && previewPane}
+            </div>
+          </div>
+        )}
+      </main>
+      <StudioDialogs
+        dialog={dialog}
+        onClose={() => setDialog(null)}
+        files={files}
+        document={compiled}
+        apiKey={apiKey}
+        model={model}
+        onConfig={(key, m) => {
+          setApiKey(key);
+          setModel(m);
+          saveGeminiConfig(key, m);
+        }}
+        onNewFile={(name) => {
+          if (
+            !/^[\p{L}\p{N}_./-]+\.(tex|bib)$/u.test(name) ||
+            name.split("/").some((part) => part === "..") ||
+            name.startsWith("/")
+          ) {
+            toast.error("Bitte einen gültigen .tex- oder .bib-Dateinamen verwenden.");
+            return;
+          }
+          if (files[name] !== undefined) {
+            toast.error("Diese Datei existiert bereits.");
+            return;
+          }
+          updateFiles({ ...files, [name]: "" });
+          onFile(name);
+          setDialog(null);
+        }}
+        onExport={() => void exportZip()}
+        onConference={(format) => {
+          setDialog(null);
+          if (!apiKey) {
+            setDialog("settings");
+            toast.info("Verbinde Gemini, um einen Formatvorschlag zu erstellen.");
+          } else
+            void send(
+              `Konvertiere die Präambel von main.tex für ${format}. Gib eine reviewbare diff-json Änderung zurück. Erhalte den Inhalt und alle Zitationen.`,
+              null,
+            );
+        }}
+        onLiterature={openLiterature}
+        onReset={() => {
+          // A reset never overwrites a cloud project: it is detached first and stays in the cloud.
+          void cloud.detach().then(() => {
+            clearWorkspace();
+            applyProject({
+              title: DEFAULT_TITLE,
+              files: { ...starterFiles },
+              active: "main.tex",
+              messages: [],
+            });
+            setMode(DEFAULT_MODE);
+            setDialog(null);
+            toast.success("Projekt zurückgesetzt");
+          });
+        }}
+        onRepair={(issues) => {
+          setDialog(null);
+          void send(
+            `Prüfe diese möglichen Layout-Probleme und schlage konkrete Reparaturen vor:\n${issues.join("\n")}`,
+            null,
+          );
+        }}
+      />
+      <input
+        type="file"
+        accept=".zip"
+        className="hidden"
+        ref={importInput}
+        aria-label="ZIP-Projekt importieren"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          void importProject(file)
+            .then(async (next) => {
+              // An import opens as its own project instead of overwriting the open cloud project.
+              await cloud.detach();
+              applyProject({
+                title: file.name.replace(/\.zip$/i, ""),
+                files: next,
+                active:
+                  next["main.tex"] !== undefined
+                    ? "main.tex"
+                    : (Object.keys(next).find((n) => n.endsWith(".tex")) ?? "main.tex"),
+                messages: [],
+              });
+              toast.success("Projekt importiert");
+              if (user) void cloud.saveCurrentSoon();
+            })
+            .catch((error) =>
+              toast.error(error instanceof Error ? error.message : "Import fehlgeschlagen."),
+            );
+          e.target.value = "";
+        }}
+      />
+      <div className="print-document">
+        <article className="print-paper">
+          <h1 dangerouslySetInnerHTML={{ __html: compiled.title }} />
+          <div className="print-author" dangerouslySetInnerHTML={{ __html: compiled.author }} />
+          <div className="print-date" dangerouslySetInnerHTML={{ __html: compiled.date }} />
+          {compiled.abstract && (
+            <section className="print-abstract">
+              <h4>Zusammenfassung</h4>
+              <p dangerouslySetInnerHTML={{ __html: compiled.abstract }} />
+            </section>
+          )}
+          <div className="print-body" dangerouslySetInnerHTML={{ __html: compiled.body }} />
+        </article>
+      </div>
+      <AccountDialogs
+        dialog={accountDialog}
+        onClose={() => setAccountDialog(null)}
+        user={user}
+        profile={cloud.profile}
+        projects={cloud.projects}
+        activeId={cloud.projectId}
+        busy={cloud.busy}
+        offer={cloud.offer}
+        localTitle={title}
+        onSaveLocal={() => void cloud.saveCurrent()}
+        onDismissOffer={cloud.dismissOffer}
+        onOpenProject={(id) => void cloud.open(id).then(() => setAccountDialog(null))}
+        onCreateProject={() => void cloud.create().then(() => setAccountDialog(null))}
+        onRenameProject={(id, next) => {
+          if (id === cloud.projectId) setTitle(next.trim() || DEFAULT_TITLE);
+          void cloud.rename(id, next);
+        }}
+        onDeleteProject={(id) => void cloud.remove(id)}
+        onSaveProfile={(next) => void cloud.updateProfile(next).then(() => setAccountDialog(null))}
+      />
+      <Toaster theme="dark" position="bottom-center" richColors />
+    </div>
+  );
+}

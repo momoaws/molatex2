@@ -28,3 +28,12 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Studio architecture
+- Keep the TanStack Start route at `/` and compose the IDE from `src/components/studio`; the supported stack retains Vite and React without replacing the router.
+- Keep browser-MVP compilation, citation validation, Gemini BYOK streaming and project portability in independent `src/services` modules so a future compiler can replace the rendering implementation.
+- Project state (files, active file, title, chat history, mode) and layout preferences persist in localStorage through `src/services/workspace-storage.ts`, read synchronously in state initializers so the editor mounts with saved content. Guests stay local-only; ZIP export stays available to everyone.
+- Signed-in users (Lovable Cloud email + password, `src/hooks/use-auth.ts`) sync the open project to the `projects` table through `src/services/cloud.ts` and `src/components/studio/useCloud.ts`: localStorage stays the working copy, the cloud link in localStorage decides offer/pull/push at session start, and saves are debounced and queued so they never overlap.
+- The visitor-provided Gemini key is stored only in this browser's localStorage under its own key and never enters project data or the database, so key handling needs no server.
+- Uploaded images are entries in the same `files` record as the sources, stored as data URLs (`src/services/assets.ts`); they are saved under their own localStorage key and reach the preview as blob URLs through `compileProject`'s `assetUrl` option, so typing never copies image data.
+- `compileProject` flattens `\input` files into one source with a per-line origin; every rendered block carries `data-file`/`data-line` for preview-to-editor sync, and problems are returned as structured `diagnostics`.
