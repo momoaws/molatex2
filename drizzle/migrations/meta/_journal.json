@@ -8,6 +8,13 @@
       "when": 1797798505463,
       "tag": "0000_create_profiles_and_projects",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797799049663,
+      "tag": "0001_project_sharing",
+      "breakpoints": true
     }
   ]
 }

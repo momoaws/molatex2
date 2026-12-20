@@ -1,3 +1,4 @@
+import { isProvider, type ProviderId } from "./ai";
 import { isImageDataUrl, isImageFile, splitFiles } from "./assets";
 import type { CloudLink } from "./cloud";
 import type { Message } from "./gemini";
@@ -5,7 +6,7 @@ import type { Message } from "./gemini";
 export const WORKSPACE_STORAGE_KEY = "latex-studio-workspace";
 /** Images are kept under their own key so typing never rewrites megabytes of image data. */
 export const ASSETS_STORAGE_KEY = "latex-studio-assets";
-/** The visitor's own Gemini key: kept in this browser only, never sent to the cloud database. */
+/** The visitor's own AI keys: kept in this browser only, never sent to the cloud database. */
 export const GEMINI_STORAGE_KEY = "latex-studio-gemini";
 export const CLOUD_LINK_STORAGE_KEY = "latex-studio-cloud-link";
 export const LAYOUT_STORAGE_KEY = "latex-studio-layout";
@@ -140,20 +141,45 @@ export function saveLayout(layout: SavedLayout): void {
   }
 }
 
-export function loadGeminiConfig(): { apiKey: string; model: string } {
+export type AiConfig = {
+  provider: ProviderId;
+  keys: Partial<Record<ProviderId, string>>;
+  models: Partial<Record<ProviderId, string>>;
+};
+
+const strings = (value: unknown): Partial<Record<ProviderId, string>> => {
+  const result: Partial<Record<ProviderId, string>> = {};
+  if (isRecord(value))
+    for (const [id, text] of Object.entries(value))
+      if (isProvider(id) && typeof text === "string" && text) result[id] = text;
+  return result;
+};
+
+/** The visitor's own keys and chosen models per provider, kept in this browser only. */
+export function loadAiConfig(): AiConfig {
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(GEMINI_STORAGE_KEY) ?? "{}");
-    if (isRecord(parsed) && typeof parsed["apiKey"] === "string" && typeof parsed["model"] === "string")
-      return { apiKey: parsed["apiKey"], model: parsed["model"] };
+    if (isRecord(parsed)) {
+      // Saved before other providers existed: one Gemini key and model.
+      if (typeof parsed["apiKey"] === "string" && typeof parsed["model"] === "string")
+        return {
+          provider: "gemini",
+          keys: { gemini: parsed["apiKey"] },
+          models: { gemini: parsed["model"] },
+        };
+      const provider = parsed["provider"];
+      if (isProvider(provider))
+        return { provider, keys: strings(parsed["keys"]), models: strings(parsed["models"]) };
+    }
   } catch {
     /* Without storage the key is simply asked for again. */
   }
-  return { apiKey: "", model: "" };
+  return { provider: "groq", keys: {}, models: {} };
 }
 
-export function saveGeminiConfig(apiKey: string, model: string): void {
+export function saveAiConfig(config: AiConfig): void {
   try {
-    if (apiKey) localStorage.setItem(GEMINI_STORAGE_KEY, JSON.stringify({ apiKey, model }));
+    if (Object.keys(config.keys).length) localStorage.setItem(GEMINI_STORAGE_KEY, JSON.stringify(config));
     else localStorage.removeItem(GEMINI_STORAGE_KEY);
   } catch {
     /* The key still works for this visit. */
@@ -174,6 +200,9 @@ export function loadCloudLink(): CloudLink | null {
         projectId: parsed["projectId"],
         syncedAt: parsed["syncedAt"],
         dirty: parsed["dirty"] === true,
+        ...(Array.isArray(parsed["dirtyParts"])
+          ? { dirtyParts: parsed["dirtyParts"].filter((part): part is string => typeof part === "string") }
+          : {}),
       };
   } catch {
     /* No link: the project is treated as local. */

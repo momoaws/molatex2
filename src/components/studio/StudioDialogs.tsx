@@ -27,7 +27,8 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
-import { fetchModels } from "@/services/gemini";
+import { PROVIDERS, PROVIDER_IDS, fetchModels, type ProviderId } from "@/services/ai";
+import type { AiConfig } from "@/services/workspace-storage";
 import { scanCitations, verifyDoi } from "@/services/citations";
 import type { CompiledDocument } from "@/services/compiler";
 export function StudioDialogs(p: {
@@ -35,9 +36,8 @@ export function StudioDialogs(p: {
   onClose: () => void;
   files: Record<string, string>;
   document: CompiledDocument;
-  apiKey: string;
-  model: string;
-  onConfig: (key: string, model: string) => void;
+  ai: AiConfig;
+  onConfig: (config: AiConfig) => void;
   onNewFile: (name: string) => void;
   onExport: () => void;
   onConference: (format: string) => void;
@@ -45,8 +45,18 @@ export function StudioDialogs(p: {
   onRepair: (issues: string[]) => void;
   onReset: () => void;
 }) {
-  const [key, setKey] = useState(p.apiKey);
-  const [model, setModel] = useState(p.model);
+  const [provider, setProvider] = useState<ProviderId>(p.ai.provider);
+  const [key, setKey] = useState(p.ai.keys[p.ai.provider] ?? "");
+  const [model, setModel] = useState(p.ai.models[p.ai.provider] ?? "");
+  const current = PROVIDERS[provider];
+  const choose = (id: ProviderId) => {
+    setProvider(id);
+    setKey(p.ai.keys[id] ?? "");
+    setModel(p.ai.models[id] ?? "");
+    setModels([]);
+    setConsent(Boolean(p.ai.keys[id]));
+    setError("");
+  };
   const [models, setModels] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -57,18 +67,20 @@ export function StudioDialogs(p: {
   const [confirmReset, setConfirmReset] = useState(false);
   useEffect(() => {
     if (p.dialog === "settings") {
-      setKey(p.apiKey);
-      setModel(p.model);
-      setConsent(Boolean(p.apiKey));
+      setProvider(p.ai.provider);
+      setKey(p.ai.keys[p.ai.provider] ?? "");
+      setModel(p.ai.models[p.ai.provider] ?? "");
+      setModels([]);
+      setConsent(Boolean(p.ai.keys[p.ai.provider]));
       setError("");
       setConfirmReset(false);
     }
-  }, [p.dialog, p.apiKey, p.model]);
+  }, [p.dialog, p.ai]);
   const loadModels = async () => {
     setLoading(true);
     setError("");
     try {
-      const available = await fetchModels(key);
+      const available = await fetchModels(provider, key.trim());
       setModels(available);
       if (!model && available[0]) setModel(available[0]);
       if (!available.length)
@@ -92,7 +104,7 @@ export function StudioDialogs(p: {
   };
   const descriptions: Record<string, string> = {
     settings:
-      "Verbinde deinen eigenen Gemini-Schlüssel. Du behältst die Kontrolle über den Kontext.",
+      "Verbinde deinen eigenen Schlüssel eines KI-Anbieters. Du behältst die Kontrolle über den Kontext.",
     share: "Nimm alle Quellen und Review-Notizen mit — ohne Lock-in.",
     export: "Alle LaTeX-Dateien, Literatur und Review-Notizen als portables ZIP.",
     newfile: "Füge deinem wissenschaftlichen Projekt eine Quelldatei hinzu.",
@@ -129,13 +141,35 @@ export function StudioDialogs(p: {
         </DialogHeader>
         {p.dialog === "settings" && (
           <>
+            <div className="auth-tabs provider-tabs" role="tablist" aria-label="KI-Anbieter">
+              {PROVIDER_IDS.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={provider === id}
+                  className={provider === id ? "active" : ""}
+                  onClick={() => choose(id)}
+                >
+                  {PROVIDERS[id].label}
+                  {p.ai.keys[id] && <span className="online-dot" />}
+                </button>
+              ))}
+            </div>
+            <p className="field-hint">
+              {current.note} Die Modelle sind schnellste zuerst sortiert.{" "}
+              <a href={current.keyUrl} target="_blank" rel="noreferrer">
+                Eigenen Schlüssel bei {current.label} erstellen
+                <ExternalLink size={11} />
+              </a>
+            </p>
             <label className="form-label">
-              Gemini API-Schlüssel
+              {current.label} API-Schlüssel
               <input
                 className="field"
                 type="password"
                 autoComplete="off"
-                aria-label="Gemini API-Schlüssel"
+                aria-label={`${current.label} API-Schlüssel`}
                 value={key}
                 onChange={(e) => setKey(e.target.value)}
                 placeholder="Eigenen API-Schlüssel eingeben"
@@ -182,7 +216,7 @@ export function StudioDialogs(p: {
                 aria-label="Eigene Modell-ID"
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
-                placeholder="Modell-ID aus deinem Google-Konto"
+                placeholder={`Modell-ID aus deinem ${current.label}-Konto`}
               />
             </label>
             <div className="privacy-note">
@@ -194,16 +228,12 @@ export function StudioDialogs(p: {
                   übertragen – auch nicht, wenn du angemeldet bist. „Verbindung entfernen“ löscht
                   ihn. Nur aktivierte Kontextdateien,
                   Gesprächsnachrichten und ausdrücklich angehängte Bilder werden beim Senden an
-                  Google Gemini übertragen.
+                  {" "}{current.company} übertragen.
                 </p>
                 <p>
                   EU-Verarbeitung und Zero-Data-Retention sind nicht verifiziert und werden hier
                   nicht zugesichert.
                 </p>
-                <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noreferrer">
-                  Google Gemini Nutzungsbedingungen
-                  <ExternalLink size={11} />
-                </a>
               </div>
             </div>
             <label className="consent-label">
@@ -212,14 +242,19 @@ export function StudioDialogs(p: {
                 checked={consent}
                 onChange={(e) => setConsent(e.target.checked)}
               />
-              Ich möchte den ausgewählten Kontext bei KI-Anfragen an Google Gemini senden.
+              Ich möchte den ausgewählten Kontext bei KI-Anfragen an {current.company} senden.
             </label>
             {error && <p className="error-text">{error}</p>}
             <div className="dialog-actions">
               <button
                 className="secondary-button"
                 onClick={() => {
-                  p.onConfig("", "");
+                  const keys = { ...p.ai.keys };
+                  const models = { ...p.ai.models };
+                  delete keys[provider];
+                  delete models[provider];
+                  const left = PROVIDER_IDS.find((id) => keys[id]);
+                  p.onConfig({ provider: left ?? provider, keys, models });
                   p.onClose();
                 }}
               >
@@ -229,7 +264,11 @@ export function StudioDialogs(p: {
                 className="primary-button"
                 disabled={!key.trim() || !model.trim() || !consent}
                 onClick={() => {
-                  p.onConfig(key.trim(), model.trim());
+                  p.onConfig({
+                    provider,
+                    keys: { ...p.ai.keys, [provider]: key.trim() },
+                    models: { ...p.ai.models, [provider]: model.trim() },
+                  });
                   p.onClose();
                 }}
               >

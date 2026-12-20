@@ -2745,6 +2745,35 @@ dl.paper-list dd {
 .project-confirm button {
   padding: 6px 9px;
 }
+.share-invite {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+}
+.share-list li {
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+}
+.share-list a.icon-button {
+  display: inline-grid;
+  place-items: center;
+}
+.share-email {
+  min-width: 0;
+  padding: 7px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.provider-tabs {
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+}
+.provider-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
 .offer-label {
   margin-top: 4px;
 }

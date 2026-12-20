@@ -72,11 +72,107 @@ export async function fetchModels(apiKey: string): Promise<string[]> {
     .filter((m) => m.supportedGenerationMethods?.includes("generateContent"))
     .map((m) => m.name.replace("models/", ""))
     .filter((name) => !/(tts|image|embedding|aqa|robotics|computer-use)/i.test(name))
-    .sort((a, b) => {
-      const fastFlashA = /flash/i.test(a) && !/thinking|pro/i.test(a) ? 1 : 0;
-      const fastFlashB = /flash/i.test(b) && !/thinking|pro/i.test(b) ? 1 : 0;
-      return fastFlashB - fastFlashA || b.localeCompare(a, undefined, { numeric: true });
-    });
+    .sort(
+      (a, b) => geminiSpeed(b) - geminiSpeed(a) || b.localeCompare(a, undefined, { numeric: true }),
+    );
+}
+
+/** Fastest first: Flash-Lite, then Flash, then everything else (Pro and thinking models). */
+function geminiSpeed(name: string): number {
+  if (/thinking|pro/i.test(name) || !/flash/i.test(name)) return 0;
+  return /lite/i.test(name) ? 2 : 1;
+}
+
+type Thinking = Record<string, unknown> | null;
+const THINKING_STORAGE_KEY = "latex-studio-gemini-thinking";
+const key = (config: Thinking) => JSON.stringify(config);
+
+/**
+ * Thinking settings to try for a model, fastest first. A setting the model rejects costs a whole
+ * round trip (HTTP 400), so the order starts with what the model family accepts and with the
+ * setting that worked last time in this browser.
+ */
+export function thinkingOrder(model: string, remembered?: Thinking | undefined): Thinking[] {
+  const name = model.toLowerCase();
+  const guess: Thinking[] = /gemini-3[^/]*pro/.test(name)
+    ? [{ thinkingLevel: "low" }, null]
+    : /gemini-3/.test(name)
+      ? [{ thinkingLevel: "minimal" }, { thinkingLevel: "low" }, null]
+      : /2\.5[^/]*pro/.test(name)
+        ? [{ thinkingBudget: 128 }, null]
+        : /2\.5/.test(name)
+          ? [{ thinkingBudget: 0 }, null]
+          : /gemini-(1|2\.0)|gemma/.test(name)
+            ? [null]
+            : [{ thinkingLevel: "minimal" }, { thinkingBudget: 0 }, null];
+  const order = remembered === undefined ? guess : [remembered, ...guess];
+  return order.filter(
+    (config, index) => order.findIndex((other) => key(other) === key(config)) === index,
+  );
+}
+
+function rememberedThinking(model: string): Thinking | undefined {
+  try {
+    const all: unknown = JSON.parse(localStorage.getItem(THINKING_STORAGE_KEY) ?? "{}");
+    if (typeof all === "object" && all !== null && model in all)
+      return (all as Record<string, Thinking>)[model];
+  } catch {
+    /* Without storage the order is simply guessed again. */
+  }
+  return undefined;
+}
+
+function rememberThinking(model: string, config: Thinking): void {
+  try {
+    const all = JSON.parse(localStorage.getItem(THINKING_STORAGE_KEY) ?? "{}") as Record<
+      string,
+      Thinking
+    >;
+    localStorage.setItem(THINKING_STORAGE_KEY, JSON.stringify({ ...all, [model]: config }));
+  } catch {
+    /* Nothing to remember without storage. */
+  }
+}
+
+/** Longest context sent per file; more makes every answer start later. */
+const CONTEXT_LIMIT = 60_000;
+
+export function systemPrompt(mode: string, files: Record<string, string>): string {
+  return `Du bist ein scharfer, konstruktiver wissenschaftlicher Mentor. Antworte auf Deutsch. Modus: ${mode}. Führe natürliche Gespräche; nicht jede Antwort benötigt Codeänderungen. Erfinde keine Quellen. Erhalte \\cite{}, \\ref{} und Mathematikumgebungen. Kontextdateien:\n${Object.entries(
+    files,
+  )
+    .map(
+      ([name, text]) =>
+        `--- ${name} ---\n${text.length > CONTEXT_LIMIT ? `${text.slice(0, CONTEXT_LIMIT)}\n[… gekürzt]` : text}`,
+    )
+    .join(
+      "\n",
+    )}\nWenn eine konkrete Änderung sinnvoll ist, liefere einen eingezäunten diff-json Block mit {"file":"main.tex","title":"...","original":"exakte eindeutige Teilzeichenfolge","replacement":"...","reason":"..."}. Beende die Antwort mit einem eingezäunten suggestions-json Block mit 2–3 konkreten Folgefragen als JSON-Array.`;
+}
+
+/** Reads a server-sent event stream and hands over every complete event. */
+export async function readEvents(
+  body: ReadableStream<Uint8Array>,
+  consume: (event: string) => void,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, "\n");
+      const events = buffer.split("\n\n");
+      buffer = events.pop() ?? "";
+      events.forEach(consume);
+      if (done) {
+        if (buffer.trim()) consume(buffer);
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 export async function streamGemini(options: {
@@ -89,13 +185,7 @@ export async function streamGemini(options: {
   signal: AbortSignal;
   onToken: (text: string) => void;
 }): Promise<void> {
-  const system = `Du bist ein scharfer, konstruktiver wissenschaftlicher Mentor. Antworte auf Deutsch. Modus: ${options.mode}. Führe natürliche Gespräche; nicht jede Antwort benötigt Codeänderungen. Erfinde keine Quellen. Erhalte \\cite{}, \\ref{} und Mathematikumgebungen. Kontextdateien:\n${Object.entries(
-    options.files,
-  )
-    .map(([name, text]) => `--- ${name} ---\n${text}`)
-    .join(
-      "\n",
-    )}\nWenn eine konkrete Änderung sinnvoll ist, liefere einen eingezäunten diff-json Block mit {"file":"main.tex","title":"...","original":"exakte eindeutige Teilzeichenfolge","replacement":"...","reason":"..."}. Beende die Antwort mit einem eingezäunten suggestions-json Block mit 2–3 konkreten Folgefragen als JSON-Array.`;
+  const system = systemPrompt(options.mode, options.files);
 
   const recentMessages = options.messages.slice(-8);
   const contents = recentMessages.map((m, index) => ({
@@ -112,14 +202,10 @@ export async function streamGemini(options: {
     options.model.replace("models/", ""),
   )}:streamGenerateContent?alt=sse`;
 
-  // Fastest first: minimal thinking (Gemini 3.x), then a zero budget (2.5), then the model default.
-  const thinkingConfigs: Array<Record<string, unknown> | null> = [
-    { thinkingLevel: "minimal" },
-    { thinkingBudget: 0 },
-    null,
-  ];
+  const model = options.model.replace("models/", "");
+  const thinkingConfigs = thinkingOrder(model, rememberedThinking(model));
 
-  const makeRequest = (thinkingConfig: Record<string, unknown> | null) =>
+  const makeRequest = (thinkingConfig: Thinking) =>
     fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": options.apiKey },
@@ -134,20 +220,20 @@ export async function streamGemini(options: {
       signal: options.signal,
     });
 
-  let response = await makeRequest(thinkingConfigs[0] ?? null);
+  let used = thinkingConfigs[0] ?? null;
+  let response = await makeRequest(used);
   for (const thinkingConfig of thinkingConfigs.slice(1)) {
     if (response.status !== 400) break;
+    used = thinkingConfig;
     response = await makeRequest(thinkingConfig);
   }
+  if (response.ok) rememberThinking(model, used);
 
   if (!response.ok || !response.body)
     throw new Error(
       `Gemini-Anfrage fehlgeschlagen (${response.status}). Modell, Schlüssel und Kontingent prüfen.`,
     );
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let full = "";
 
   const consume = (event: string) => {
@@ -175,21 +261,7 @@ export async function streamGemini(options: {
       }
   };
 
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, "\n");
-      const events = buffer.split("\n\n");
-      buffer = events.pop() ?? "";
-      events.forEach(consume);
-      if (done) {
-        if (buffer.trim()) consume(buffer);
-        break;
-      }
-    }
-    if (!full)
-      throw new Error("Gemini hat keinen Text zurückgegeben. Bitte die Anfrage neu formulieren.");
-  } finally {
-    reader.releaseLock();
-  }
+  await readEvents(response.body, consume);
+  if (!full)
+    throw new Error("Gemini hat keinen Text zurückgegeben. Bitte die Anfrage neu formulieren.");
 }

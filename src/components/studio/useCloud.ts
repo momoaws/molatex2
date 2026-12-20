@@ -6,21 +6,33 @@ import {
   createProject,
   deleteProject,
   getProfile,
+  getProjectVersion,
+  leaveProject,
   listProjects,
   loadProject,
   renameProject,
   resumeAction,
   saveProfile,
   saveProject,
+  type CloudProject,
   type CloudProjectMeta,
   type Profile,
   type ProjectData,
 } from "@/services/cloud";
+import { baseFromDirtyParts, changedParts, mergeProject } from "@/services/collab";
 import { starterFiles } from "@/services/starter";
 import { loadCloudLink, saveCloudLink } from "@/services/workspace-storage";
 
 export type CloudStatus = "local" | "saving" | "saved" | "error";
 const SAVE_DELAY = 1500;
+const GONE =
+  "Dieses Cloud-Projekt wurde gelöscht oder ist nicht mehr für dich freigegeben. Dein Stand bleibt lokal erhalten.";
+const content = (project: CloudProject): ProjectData => ({
+  title: project.title,
+  files: project.files,
+  active: project.active,
+  messages: project.messages,
+});
 
 const same = (a: ProjectData | null, b: ProjectData) =>
   a !== null &&
@@ -36,12 +48,16 @@ const message = (error: unknown, fallback: string) =>
  * Keeps the open project in sync with the signed-in user's cloud projects. Guests never touch it:
  * without a user the status stays "local" and the workspace keeps using the browser's storage.
  * `apply` must put exactly the given objects into the workspace state, so a freshly loaded
- * project is recognised as already saved.
+ * project is recognised as already saved. With `soft` it only merges in what other people saved
+ * and must not interrupt what the user is doing.
+ *
+ * Several people can work on one project: a save only goes through while the cloud copy is the
+ * version this browser last saw; otherwise the newer copy is merged in first and the save retried.
  */
 export function useCloud(options: {
   user: User | null;
   data: ProjectData;
-  apply: (project: ProjectData) => void;
+  apply: (project: ProjectData, soft?: boolean) => void;
 }) {
   const { user, data, apply } = options;
   const [projects, setProjects] = useState<CloudProjectMeta[]>([]);
@@ -59,11 +75,14 @@ export function useCloud(options: {
   userRef.current = user;
   const idRef = useRef<string | null>(null);
   const synced = useRef<ProjectData | null>(null);
+  /** Save time of the cloud copy this browser last saw. */
+  const version = useRef("");
   const timer = useRef<number | null>(null);
   const queue = useRef<Promise<void>>(Promise.resolve());
 
   const link = useCallback((id: string | null, syncedAt = "", dirty = false) => {
     idRef.current = id;
+    version.current = id ? syncedAt : "";
     setProjectId(id);
     const current = userRef.current;
     saveCloudLink(id && current ? { userId: current.id, projectId: id, syncedAt, dirty } : null);
@@ -76,38 +95,142 @@ export function useCloud(options: {
   const touch = (meta: CloudProjectMeta) =>
     setProjects((list) => [meta, ...list.filter((project) => project.id !== meta.id)]);
 
+  const gone = useCallback(
+    (id: string) => {
+      link(null);
+      setProjects((list) => list.filter((project) => project.id !== id));
+      toast.warning(GONE);
+    },
+    [link],
+  );
+
+  /**
+   * Merges a newer cloud copy into the open project. True when local changes are left that the
+   * cloud does not have yet.
+   */
+  const absorb = useCallback((remote: CloudProject): boolean => {
+    const local = dataRef.current;
+    const { merged, conflicts, pending } = mergeProject(synced.current, local, content(remote));
+    // The saved state keeps the merged objects wherever they hold the same content as the cloud,
+    // so an unchanged part is never saved back (two browsers would otherwise answer each other forever).
+    synced.current = {
+      title: remote.title,
+      files: pending.files ? remote.files : merged.files,
+      messages: pending.messages ? remote.messages : merged.messages,
+      active: merged.active,
+    };
+    version.current = remote.updated_at;
+    if (!same(local, merged)) {
+      applyRef.current(merged, true);
+      dataRef.current = merged;
+    }
+    setProjects((list) =>
+      list.map((project) =>
+        project.id === remote.id
+          ? { ...project, title: remote.title, updated_at: remote.updated_at }
+          : project,
+      ),
+    );
+    if (conflicts.length)
+      toast.warning(
+        `Gleichzeitig geändert: ${conflicts.join(", ")}. Deine Fassung wurde behalten.`,
+      );
+    return pending.files || pending.messages || pending.title;
+  }, []);
+
   /** Writes the current state to its cloud project; calls are queued so saves never overlap. */
   const push = useCallback((): Promise<void> => {
     queue.current = queue.current.then(async () => {
       const id = idRef.current;
-      const snapshot = dataRef.current;
-      if (!id || !userRef.current || same(synced.current, snapshot)) return;
+      const current = userRef.current;
+      if (!id || !current || same(synced.current, dataRef.current)) return;
       try {
-        const meta = await saveProject(id, snapshot);
-        if (idRef.current !== id) return;
-        if (!meta) {
-          link(null);
-          setProjects((list) => list.filter((project) => project.id !== id));
-          toast.warning("Dieses Cloud-Projekt wurde gelöscht. Dein Stand bleibt lokal erhalten.");
-          return;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const snapshot = dataRef.current;
+          if (same(synced.current, snapshot)) {
+            saveCloudLink({
+              userId: current.id,
+              projectId: id,
+              syncedAt: version.current,
+              dirty: false,
+            });
+            setStatus("saved");
+            return;
+          }
+          const meta = await saveProject(id, snapshot, version.current || undefined);
+          if (idRef.current !== id) return;
+          if (meta) {
+            synced.current = snapshot;
+            version.current = meta.updated_at;
+            touch(meta);
+            const clean = same(snapshot, dataRef.current);
+            saveCloudLink({
+              userId: current.id,
+              projectId: id,
+              syncedAt: meta.updated_at,
+              dirty: !clean,
+              ...(clean ? {} : { dirtyParts: changedParts(snapshot, dataRef.current) }),
+            });
+            if (clean) setStatus("saved");
+            return;
+          }
+          // Someone else saved meanwhile (or the project is gone): take their changes in, then retry.
+          const remote = await loadProject(id);
+          if (idRef.current !== id) return;
+          if (!remote) {
+            gone(id);
+            return;
+          }
+          absorb(remote);
         }
-        synced.current = snapshot;
-        touch(meta);
-        const clean = same(snapshot, dataRef.current);
-        saveCloudLink({
-          userId: userRef.current.id,
-          projectId: id,
-          syncedAt: meta.updated_at,
-          dirty: !clean,
-        });
-        if (clean) setStatus("saved");
+        throw new Error("Speichern in der Cloud fehlgeschlagen. Bitte erneut versuchen.");
       } catch (error) {
         setStatus("error");
         toast.error(message(error, "Speichern in der Cloud fehlgeschlagen."));
       }
     });
     return queue.current;
-  }, [link]);
+  }, [absorb, gone]);
+
+  /** Looks whether someone else saved the open project and merges their changes in. */
+  const checkRemote = useCallback(() => {
+    queue.current = queue.current.then(async () => {
+      const id = idRef.current;
+      const current = userRef.current;
+      if (!id || !current) return;
+      try {
+        const latest = await getProjectVersion(id);
+        if (idRef.current !== id) return;
+        if (latest === null) {
+          gone(id);
+          return;
+        }
+        if (latest === version.current) return;
+        const remote = await loadProject(id);
+        if (!remote || idRef.current !== id) return;
+        const pending = absorb(remote);
+        saveCloudLink({
+          userId: current.id,
+          projectId: id,
+          syncedAt: remote.updated_at,
+          dirty: pending,
+          ...(pending && synced.current
+            ? { dirtyParts: changedParts(synced.current, dataRef.current) }
+            : {}),
+        });
+        if (!pending) setStatus("saved");
+        else if (timer.current === null) {
+          setStatus("saving");
+          timer.current = window.setTimeout(() => {
+            timer.current = null;
+            void push();
+          }, SAVE_DELAY);
+        }
+      } catch {
+        /* The next signal or save tries again. */
+      }
+    });
+  }, [absorb, gone, push]);
 
   const flush = useCallback(async () => {
     if (timer.current !== null) {
@@ -161,8 +284,28 @@ export function useCloud(options: {
             return;
           }
         }
-        // "push": the effect below saves the local copy once the project id is set.
+        // "push": keep the local copy. The effect below saves it once the project id is set.
         idRef.current = saved.projectId;
+        version.current = saved.syncedAt;
+        const meta = list.find((project) => project.id === saved.projectId);
+        if (meta && meta.updated_at !== saved.syncedAt) {
+          // Others saved while this browser had unsaved edits: keep those edits, take the rest.
+          const project = await loadProject(saved.projectId);
+          if (cancelled) return;
+          if (project) {
+            synced.current = baseFromDirtyParts(
+              dataRef.current,
+              content(project),
+              saved.dirtyParts,
+            );
+            const pending = absorb(project);
+            saveCloudLink({ ...saved, syncedAt: project.updated_at, dirty: pending });
+            if (!pending) setStatus("saved");
+          }
+        } else if (!saved.dirty) {
+          synced.current = dataRef.current;
+          setStatus("saved");
+        }
         setProjectId(saved.projectId);
       } catch (error) {
         if (!cancelled) {
@@ -174,7 +317,7 @@ export function useCloud(options: {
     return () => {
       cancelled = true;
     };
-  }, [userId, link]);
+  }, [userId, link, absorb]);
 
   // Auto-save 1.5 s after the last change.
   useEffect(() => {
@@ -183,15 +326,49 @@ export function useCloud(options: {
     if (same(synced.current, snapshot)) return;
     setStatus("saving");
     const saved = loadCloudLink();
-    if (saved && !saved.dirty) saveCloudLink({ ...saved, dirty: true });
+    if (saved) {
+      const { dirtyParts: _previous, ...rest } = saved;
+      saveCloudLink({
+        ...rest,
+        dirty: true,
+        ...(synced.current
+          ? { dirtyParts: changedParts(synced.current, snapshot) }
+          : saved.dirtyParts
+            ? { dirtyParts: saved.dirtyParts }
+            : {}),
+      });
+    }
     timer.current = window.setTimeout(() => {
       timer.current = null;
       void push();
     }, SAVE_DELAY);
     return () => {
-      if (timer.current !== null) window.clearTimeout(timer.current);
+      if (timer.current !== null) {
+        window.clearTimeout(timer.current);
+        timer.current = null;
+      }
     };
   }, [data.files, data.title, data.active, data.messages, projectId, userId, push]);
+
+  // Live updates: every save rings a private channel of the project (no content is sent). The
+  // browser then fetches the newer copy itself. Reconnects and returning to the tab check too.
+  useEffect(() => {
+    if (!userId || !projectId) return;
+    const channel = supabase
+      .channel(`project:${projectId}`, { config: { private: true } })
+      .on("broadcast", { event: "saved" }, () => checkRemote())
+      .subscribe((state) => {
+        if (state === "SUBSCRIBED") checkRemote();
+      });
+    const visible = () => {
+      if (document.visibilityState === "visible") checkRemote();
+    };
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      document.removeEventListener("visibilitychange", visible);
+      void supabase.removeChannel(channel);
+    };
+  }, [userId, projectId, checkRemote]);
 
   const run = async (action: () => Promise<void>, fallback: string) => {
     setBusy(true);
@@ -212,12 +389,7 @@ export function useCloud(options: {
         setProjects((list) => list.filter((item) => item.id !== id));
         throw new Error("Dieses Projekt existiert nicht mehr.");
       }
-      const next = {
-        title: project.title,
-        files: project.files,
-        active: project.active,
-        messages: project.messages,
-      };
+      const next = content(project);
       synced.current = next;
       applyRef.current(next);
       link(project.id, project.updated_at);
@@ -241,6 +413,12 @@ export function useCloud(options: {
     status: user && projectId ? status : ("local" as CloudStatus),
     projects,
     projectId,
+    /** True when the open cloud project belongs to the signed-in user (only owners invite). */
+    owner: Boolean(
+      user &&
+      projectId &&
+      projects.find((project) => project.id === projectId)?.user_id === user.id,
+    ),
     offer,
     busy,
     profile,
@@ -263,7 +441,12 @@ export function useCloud(options: {
     },
     rename: (id: string, title: string) =>
       run(async () => {
-        await renameProject(id, title);
+        const renamed = await renameProject(id, title);
+        if (renamed && id === idRef.current) {
+          version.current = renamed;
+          const saved = loadCloudLink();
+          if (saved) saveCloudLink({ ...saved, syncedAt: renamed });
+        }
         setProjects((list) =>
           list.map((project) =>
             project.id === id ? { ...project, title: title.trim() || "Neues Projekt" } : project,
@@ -277,9 +460,13 @@ export function useCloud(options: {
           await queue.current;
           link(null);
         }
-        await deleteProject(id);
+        const current = userRef.current;
+        const shared =
+          current && projects.find((project) => project.id === id)?.user_id !== current.id;
+        if (shared) await leaveProject(id, current.email ?? "");
+        else await deleteProject(id);
         setProjects((list) => list.filter((project) => project.id !== id));
-        toast.success("Projekt gelöscht");
+        toast.success(shared ? "Projekt verlassen" : "Projekt gelöscht");
       }, "Löschen fehlgeschlagen."),
     updateProfile: (next: Profile) =>
       run(async () => {

@@ -4,9 +4,9 @@ import {
   GEMINI_STORAGE_KEY,
   WORKSPACE_STORAGE_KEY,
   loadCloudLink,
-  loadGeminiConfig,
+  loadAiConfig,
+  saveAiConfig,
   saveCloudLink,
-  saveGeminiConfig,
   saveWorkspace,
 } from "../services/workspace-storage";
 
@@ -18,7 +18,7 @@ const link = (over: Partial<CloudLink> = {}): CloudLink => ({
   dirty: false,
   ...over,
 });
-const remote = (updated_at: string) => [{ id: "p1", title: "Paper", updated_at }];
+const remote = (updated_at: string) => [{ id: "p1", title: "Paper", updated_at, user_id: USER }];
 
 describe("sign-in messages", () => {
   it("explains wrong credentials, unconfirmed email and existing accounts in German", () => {
@@ -67,19 +67,33 @@ describe("what happens to the local project after sign-in", () => {
   });
 });
 
-describe("Gemini key", () => {
+describe("AI keys", () => {
   beforeEach(() => localStorage.clear());
 
-  it("is kept in this browser across reloads and removed when cleared", () => {
-    saveGeminiConfig("test-only-key", "test-model");
-    expect(loadGeminiConfig()).toEqual({ apiKey: "test-only-key", model: "test-model" });
-    saveGeminiConfig("", "test-model");
+  it("are kept in this browser across reloads, one per provider, and removed when cleared", () => {
+    const config = {
+      provider: "groq" as const,
+      keys: { groq: "test-only-groq", gemini: "test-only-gemini" },
+      models: { groq: "fast-model" },
+    };
+    saveAiConfig(config);
+    expect(loadAiConfig()).toEqual(config);
+    saveAiConfig({ provider: "groq", keys: {}, models: {} });
     expect(localStorage.getItem(GEMINI_STORAGE_KEY)).toBeNull();
-    expect(loadGeminiConfig()).toEqual({ apiKey: "", model: "" });
+    expect(loadAiConfig().keys).toEqual({});
   });
 
-  it("is never part of the saved project, which is what goes to the cloud", () => {
-    saveGeminiConfig("test-only-key", "test-model");
+  it("keeps a Gemini key that was saved before other providers existed", () => {
+    localStorage.setItem(GEMINI_STORAGE_KEY, JSON.stringify({ apiKey: "test-only-key", model: "m" }));
+    expect(loadAiConfig()).toEqual({
+      provider: "gemini",
+      keys: { gemini: "test-only-key" },
+      models: { gemini: "m" },
+    });
+  });
+
+  it("are never part of the saved project, which is what goes to the cloud", () => {
+    saveAiConfig({ provider: "groq", keys: { groq: "test-only-key" }, models: {} });
     saveWorkspace({ files: { "main.tex": "x" }, active: "main.tex", title: "T", messages: [], mode: "Co-Autor" });
     expect(localStorage.getItem(WORKSPACE_STORAGE_KEY)).not.toContain("test-only-key");
   });

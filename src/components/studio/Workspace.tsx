@@ -40,20 +40,20 @@ import {
 import { starterFiles, introductionOriginal, introductionImproved } from "@/services/starter";
 import {
   applyDiff,
-  streamGemini,
   type Message,
   type ProposedDiff,
   type ImageInput,
 } from "@/services/gemini";
+import { PROVIDERS, streamChat } from "@/services/ai";
 import { toBibTex, type LiteratureResult } from "@/services/citations";
 import { importProject, exportProject, deliverFile } from "@/services/project";
 import {
   clearWorkspace,
-  loadGeminiConfig,
+  loadAiConfig,
   loadLayout,
   loadWorkspace,
   saveAssets,
-  saveGeminiConfig,
+  saveAiConfig,
   saveLayout,
   saveWorkspace,
 } from "@/services/workspace-storage";
@@ -120,9 +120,10 @@ export default function Workspace() {
   const [mode, setMode] = useState(saved?.mode ?? DEFAULT_MODE);
   const [messages, setMessages] = useState<Message[]>(saved?.messages ?? []);
   const [busy, setBusy] = useState(false);
-  const [gemini] = useState(loadGeminiConfig);
-  const [apiKey, setApiKey] = useState(gemini.apiKey);
-  const [model, setModel] = useState(gemini.model);
+  const [ai, setAi] = useState(loadAiConfig);
+  const provider = ai.provider;
+  const apiKey = ai.keys[provider] ?? "";
+  const model = ai.models[provider] ?? "";
   const [accountDialog, setAccountDialog] = useState<AccountDialog>(null);
   const [literatureQuery, setLiteratureQuery] = useState("");
   const [compact, setCompact] = useState(false);
@@ -142,13 +143,28 @@ export default function Workspace() {
     saveLayout({ dock, swapped, sidebar });
   }, [dock, swapped, sidebar]);
 
-  // Persist files, active file, title, mode & chat history on every change
+  // Opens the connection to the AI provider ahead of the first question, which saves its setup time.
   useEffect(() => {
+    if (!apiKey) return;
+    const link = document.createElement("link");
+    link.rel = "preconnect";
+    link.href = new URL(PROVIDERS[provider].base ?? "https://generativelanguage.googleapis.com").origin;
+    document.head.appendChild(link);
+    return () => link.remove();
+  }, [provider, apiKey]);
+
+  // An invitation link opens the sign-in for guests and the project list for signed-in people.
+  const invited = useRef(new URLSearchParams(window.location.search).has("einladung"));
+
+  // Persist files, active file, title, mode & chat history on every change (not for every word
+  // of a streaming answer: that would rewrite the whole project many times per second)
+  useEffect(() => {
+    if (busy) return;
     const ok = saveWorkspace({ files, active, title, messages, mode });
     if (!ok && storageOk.current.text)
       toast.warning("Der Browser konnte das Projekt nicht lokal speichern. Bitte als ZIP exportieren.");
     storageOk.current.text = ok;
-  }, [files, active, title, messages, mode]);
+  }, [files, active, title, messages, mode, busy]);
 
   // Persist uploaded images separately, only when one is added, replaced or removed
   const images = imageSignature(files);
@@ -170,9 +186,20 @@ export default function Workspace() {
     return () => window.clearTimeout(timer);
   }, [files, build]);
 
-  // Replaces the open project (cloud project opened, new project, ZIP import, reset).
+  // Replaces the open project (cloud project opened, new project, ZIP import, reset). `soft`
+  // only merges in what other people saved: the answer in progress, the open file and the
+  // selection stay as they are.
   const applyProject = useCallback(
-    (project: ProjectData) => {
+    (project: ProjectData, soft = false) => {
+      if (soft) {
+        filesRef.current = project.files;
+        setFiles(project.files);
+        setActive(project.active);
+        setContext((names) => names.filter((name) => project.files[name] !== undefined));
+        setTitle(project.title);
+        setMessages(project.messages);
+        return;
+      }
       abort.current?.abort();
       filesRef.current = project.files;
       setFiles(project.files);
@@ -197,6 +224,13 @@ export default function Workspace() {
     [title, files, active, messages],
   );
   const cloud = useCloud({ user, data: projectData, apply: applyProject });
+
+  useEffect(() => {
+    if (!authReady || !invited.current) return;
+    invited.current = false;
+    window.history.replaceState(null, "", window.location.pathname);
+    setAccountDialog(user ? "projects" : "auth");
+  }, [authReady, user]);
 
   const compile = useCallback(() => {
     setCompiled(build(filesRef.current));
@@ -380,8 +414,16 @@ export default function Workspace() {
     setMobileTab("Editor & KI");
     const controller = new AbortController();
     abort.current = controller;
+    // Show at most one update per screen refresh, however fast the words arrive.
+    let latest = "";
+    let frame = 0;
+    const show = () => {
+      frame = 0;
+      setMessages([...history, { role: "assistant", content: latest }]);
+    };
     try {
-      await streamGemini({
+      await streamChat({
+        provider,
         apiKey,
         model,
         mode,
@@ -393,9 +435,16 @@ export default function Workspace() {
         ),
         image,
         signal: controller.signal,
-        onToken: (content) => setMessages([...history, { role: "assistant", content }]),
+        onToken: (content) => {
+          latest = content;
+          if (!frame) frame = window.requestAnimationFrame(show);
+        },
       });
+      if (frame) window.cancelAnimationFrame(frame);
+      show();
     } catch (error) {
+      if (frame) window.cancelAnimationFrame(frame);
+      if (latest) show();
       if (error instanceof Error && error.name === "AbortError") toast.info("Antwort gestoppt");
       else {
         const message = error instanceof Error ? error.message : "KI-Anfrage fehlgeschlagen.";
@@ -566,7 +615,7 @@ export default function Workspace() {
         setSidebar(false);
         setMobileTab("Editor & KI");
       }}
-      onShare={() => setDialog("share")}
+      onShare={() => setAccountDialog("share")}
       onNewFile={() => setDialog("newfile")}
       onAddCitation={addCitation}
       onUploadImages={(list) => void uploadImages(list)}
@@ -760,12 +809,10 @@ export default function Workspace() {
         onClose={() => setDialog(null)}
         files={files}
         document={compiled}
-        apiKey={apiKey}
-        model={model}
-        onConfig={(key, m) => {
-          setApiKey(key);
-          setModel(m);
-          saveGeminiConfig(key, m);
+        ai={ai}
+        onConfig={(next) => {
+          setAi(next);
+          saveAiConfig(next);
         }}
         onNewFile={(name) => {
           if (
@@ -789,7 +836,7 @@ export default function Workspace() {
           setDialog(null);
           if (!apiKey) {
             setDialog("settings");
-            toast.info("Verbinde Gemini, um einen Formatvorschlag zu erstellen.");
+            toast.info("Verbinde eine KI, um einen Formatvorschlag zu erstellen.");
           } else
             void send(
               `Konvertiere die Präambel von main.tex für ${format}. Gib eine reviewbare diff-json Änderung zurück. Erhalte den Inhalt und alle Zitationen.`,
@@ -872,6 +919,8 @@ export default function Workspace() {
         profile={cloud.profile}
         projects={cloud.projects}
         activeId={cloud.projectId}
+        owner={cloud.owner}
+        onOpen={setAccountDialog}
         busy={cloud.busy}
         offer={cloud.offer}
         localTitle={title}

@@ -9,13 +9,21 @@ export type ProjectData = {
   active: string;
   messages: Message[];
 };
-export type CloudProjectMeta = { id: string; title: string; updated_at: string };
-export type CloudProject = ProjectData & { id: string; updated_at: string };
+export type CloudProjectMeta = { id: string; title: string; updated_at: string; user_id: string };
+export type CloudProject = ProjectData & { id: string; updated_at: string; user_id: string };
+export type ProjectShare = { id: string; email: string; created_at: string };
 export type Profile = { display_name: string; avatar_url: string | null };
 /** Which cloud project this browser's local copy belongs to, and whether it has unsaved edits. */
-export type CloudLink = { userId: string; projectId: string; syncedAt: string; dirty: boolean };
+export type CloudLink = {
+  userId: string;
+  projectId: string;
+  syncedAt: string;
+  dirty: boolean;
+  /** File names (and title/chat marks) changed since the last save; absent means "all of it". */
+  dirtyParts?: string[];
+};
 
-const META = "id, title, updated_at";
+const META = "id, title, updated_at, user_id";
 
 function fail(action: string, error: { message: string }): Error {
   console.error(`${action}: ${error.message}`);
@@ -62,6 +70,7 @@ export async function loadProject(id: string): Promise<CloudProject | null> {
     id: data.id,
     title: data.title,
     updated_at: data.updated_at,
+    user_id: data.user_id,
     files,
     active: files[data.active_file] !== undefined ? data.active_file : fallback,
     messages: toMessages(data.messages),
@@ -81,29 +90,101 @@ export async function createProject(project: ProjectData): Promise<CloudProjectM
   return data;
 }
 
-/** Null when the project no longer exists (deleted on another device). */
-export async function saveProject(id: string, project: ProjectData): Promise<CloudProjectMeta | null> {
-  const { data, error } = await supabase
-    .from("projects")
-    .update(row(project))
-    .eq("id", id)
-    .select(META)
-    .maybeSingle();
+/**
+ * Saves only when the cloud copy is still the version this browser last saw (`expected`), so
+ * nobody's changes are overwritten. Null when it changed meanwhile, was deleted or is no longer
+ * shared with this user.
+ */
+export async function saveProject(
+  id: string,
+  project: ProjectData,
+  expected?: string,
+): Promise<CloudProjectMeta | null> {
+  let query = supabase.from("projects").update(row(project)).eq("id", id);
+  if (expected) query = query.eq("updated_at", expected);
+  const { data, error } = await query.select(META).maybeSingle();
   if (error) throw fail("Speichern in der Cloud", error);
   return data;
 }
 
-export async function renameProject(id: string, title: string): Promise<void> {
-  const { error } = await supabase
+/** The version (last save time) of the cloud copy, or null when it is gone or not shared anymore. */
+export async function getProjectVersion(id: string): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("projects")
+    .select("updated_at")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw fail("Projekt prüfen", error);
+  return data?.updated_at ?? null;
+}
+
+/** Returns the new version of the renamed project. */
+export async function renameProject(id: string, title: string): Promise<string | null> {
+  const { data, error } = await supabase
     .from("projects")
     .update({ title: title.trim() || "Neues Projekt" })
-    .eq("id", id);
+    .eq("id", id)
+    .select("updated_at")
+    .maybeSingle();
   if (error) throw fail("Umbenennen", error);
+  return data?.updated_at ?? null;
 }
 
 export async function deleteProject(id: string): Promise<void> {
   const { error } = await supabase.from("projects").delete().eq("id", id);
   if (error) throw fail("Löschen", error);
+}
+
+/** Checks an address typed into the invite field. Invitations are matched by lower-case address. */
+export function inviteEmail(
+  value: string,
+  ownEmail: string | undefined,
+  invited: string[],
+): { email: string } | { error: string } {
+  const email = value.trim().toLowerCase();
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+    return { error: "Bitte gib eine gültige E-Mail-Adresse ein." };
+  if (email === ownEmail?.trim().toLowerCase())
+    return { error: "Das ist deine eigene Adresse – du hast bereits Zugriff." };
+  if (invited.includes(email)) return { error: "Diese Person ist bereits eingeladen." };
+  return { email };
+}
+
+export async function listShares(projectId: string): Promise<ProjectShare[]> {
+  const { data, error } = await supabase
+    .from("project_shares")
+    .select("id, email, created_at")
+    .eq("project_id", projectId)
+    .order("created_at")
+    .order("id");
+  if (error) throw fail("Einladungen laden", error);
+  return data;
+}
+
+export async function addShare(projectId: string, email: string): Promise<ProjectShare> {
+  const { data, error } = await supabase
+    .from("project_shares")
+    .insert({ project_id: projectId, email })
+    .select("id, email, created_at")
+    .single();
+  if (error?.code === "23505") throw new Error("Diese Person ist bereits eingeladen.");
+  if (error) throw fail("Einladen", error);
+  return data;
+}
+
+export async function removeShare(id: string): Promise<void> {
+  const { error } = await supabase.from("project_shares").delete().eq("id", id);
+  if (error) throw fail("Entfernen", error);
+}
+
+/** An invited person gives up their own access; the project stays for everyone else. */
+export async function leaveProject(projectId: string, email: string): Promise<void> {
+  const { error } = await supabase
+    .from("project_shares")
+    .delete()
+    .eq("project_id", projectId)
+    .eq("email", email.trim().toLowerCase());
+  if (error) throw fail("Verlassen", error);
 }
 
 export async function getProfile(userId: string): Promise<Profile> {

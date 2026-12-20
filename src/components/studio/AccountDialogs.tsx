@@ -4,17 +4,21 @@ import {
   Check,
   Cloud,
   CloudUpload,
+  Copy,
   FolderOpen,
   LoaderCircle,
   LogIn,
   LogOut,
+  Mail,
   MailCheck,
   Pencil,
   Plus,
   Trash2,
   UserRound,
+  Users,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
 import {
   Dialog,
   DialogContent,
@@ -32,14 +36,25 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { supabase } from "@/integrations/supabase/client";
 import { resizeAvatar } from "@/services/assets";
-import { authErrorMessage, type CloudProjectMeta, type Profile } from "@/services/cloud";
+import {
+  addShare,
+  authErrorMessage,
+  inviteEmail,
+  listShares,
+  removeShare,
+  type CloudProjectMeta,
+  type Profile,
+  type ProjectShare,
+} from "@/services/cloud";
 
-export type AccountDialog = "auth" | "projects" | "profile" | null;
+export type AccountDialog = "auth" | "projects" | "profile" | "share" | null;
 
 export function initials(profile: Profile, user: User): string {
   const source = profile.display_name.trim() || user.email || "?";
   const parts = source.split(/[\s@._-]+/).filter(Boolean);
-  return ((parts[0]?.[0] ?? "?") + (profile.display_name.trim() ? (parts[1]?.[0] ?? "") : "")).toUpperCase();
+  return (
+    (parts[0]?.[0] ?? "?") + (profile.display_name.trim() ? (parts[1]?.[0] ?? "") : "")
+  ).toUpperCase();
 }
 
 export function Avatar({ profile, user }: { profile: Profile; user: User }) {
@@ -82,6 +97,10 @@ export function AccountMenu(p: {
         <DropdownMenuItem onSelect={() => p.onOpen("projects")}>
           <FolderOpen />
           Meine Projekte
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => p.onOpen("share")}>
+          <Users />
+          Projekt teilen
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => p.onOpen("profile")}>
           <UserRound />
@@ -223,6 +242,7 @@ function AuthForm({ onDone }: { onDone: () => void }) {
 }
 
 function ProjectList(p: {
+  userId: string;
   projects: CloudProjectMeta[];
   activeId: string | null;
   busy: boolean;
@@ -239,80 +259,285 @@ function ProjectList(p: {
   return (
     <>
       <ul className="project-list">
-        {p.projects.map((project) => (
-          <li key={project.id} className={project.id === p.activeId ? "active" : ""}>
-            {editing === project.id ? (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  p.onRename(project.id, title);
-                  setEditing(null);
-                }}
-              >
-                <input
-                  className="field"
-                  autoFocus
-                  aria-label="Neuer Projektname"
-                  value={title}
-                  maxLength={120}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
-                <button className="icon-button" aria-label="Namen speichern">
-                  <Check size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label="Umbenennen abbrechen"
-                  onClick={() => setEditing(null)}
-                >
-                  <X size={14} />
-                </button>
-              </form>
-            ) : confirm === project.id ? (
-              <div className="project-confirm">
-                <span>„{project.title}“ endgültig löschen?</span>
-                <button className="secondary-button" onClick={() => setConfirm(null)}>
-                  Abbrechen
-                </button>
-                <button
-                  className="danger-button"
-                  disabled={p.busy}
-                  onClick={() => {
-                    p.onDelete(project.id);
-                    setConfirm(null);
+        {p.projects.map((project) => {
+          const shared = project.user_id !== p.userId;
+          return (
+            <li key={project.id} className={project.id === p.activeId ? "active" : ""}>
+              {editing === project.id ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    p.onRename(project.id, title);
+                    setEditing(null);
                   }}
                 >
-                  Löschen
-                </button>
-              </div>
-            ) : (
+                  <input
+                    className="field"
+                    autoFocus
+                    aria-label="Neuer Projektname"
+                    value={title}
+                    maxLength={120}
+                    onChange={(e) => setTitle(e.target.value)}
+                  />
+                  <button className="icon-button" aria-label="Namen speichern">
+                    <Check size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label="Umbenennen abbrechen"
+                    onClick={() => setEditing(null)}
+                  >
+                    <X size={14} />
+                  </button>
+                </form>
+              ) : confirm === project.id ? (
+                <div className="project-confirm">
+                  <span>
+                    {shared
+                      ? `„${project.title}“ verlassen? Für die anderen bleibt es erhalten.`
+                      : `„${project.title}“ endgültig löschen?`}
+                  </span>
+                  <button className="secondary-button" onClick={() => setConfirm(null)}>
+                    Abbrechen
+                  </button>
+                  <button
+                    className="danger-button"
+                    disabled={p.busy}
+                    onClick={() => {
+                      p.onDelete(project.id);
+                      setConfirm(null);
+                    }}
+                  >
+                    {shared ? "Verlassen" : "Löschen"}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    className="project-open"
+                    disabled={p.busy || project.id === p.activeId}
+                    onClick={() => p.onOpen(project.id)}
+                  >
+                    <strong>{project.title}</strong>
+                    <span>
+                      {project.id === p.activeId ? "Geöffnet · " : ""}
+                      {shared ? "Mit dir geteilt · " : ""}
+                      {date(project.updated_at)}
+                    </span>
+                  </button>
+                  <button
+                    className="icon-button"
+                    aria-label={`${project.title} umbenennen`}
+                    onClick={() => {
+                      setTitle(project.title);
+                      setEditing(project.id);
+                    }}
+                  >
+                    <Pencil size={13} />
+                  </button>
+                  <button
+                    className="icon-button"
+                    aria-label={shared ? `${project.title} verlassen` : `${project.title} löschen`}
+                    onClick={() => setConfirm(project.id)}
+                  >
+                    {shared ? <LogOut size={13} /> : <Trash2 size={13} />}
+                  </button>
+                </>
+              )}
+            </li>
+          );
+        })}
+        {!p.projects.length && <li className="project-empty">Noch keine Projekte in der Cloud.</li>}
+      </ul>
+      <button className="primary-button full-width" disabled={p.busy} onClick={p.onCreate}>
+        {p.busy ? <LoaderCircle size={14} className="animate-spin" /> : <Plus size={14} />}
+        Neues Projekt
+      </button>
+    </>
+  );
+}
+
+/** The text an owner sends to an invited person, by link or from their own mail program. */
+export function invitationText(
+  inviter: string,
+  title: string,
+  email: string,
+  link: string,
+): string {
+  return `${inviter} lädt dich ein, am LaTeX-Projekt „${title}“ mitzuarbeiten.\n\nÖffne ${link} und melde dich mit der Adresse ${email} an oder registriere dich damit. Das Projekt findest du danach unter „Meine Projekte“.`;
+}
+
+function ShareForm(p: {
+  user: User | null;
+  profile: Profile;
+  projectId: string | null;
+  owner: boolean;
+  title: string;
+  busy: boolean;
+  onSignIn: () => void;
+  onSaveToCloud: () => void;
+}) {
+  const [shares, setShares] = useState<ProjectShare[] | null>(null);
+  const [email, setEmail] = useState("");
+  const [error, setError] = useState("");
+  const [working, setWorking] = useState(false);
+  const { user, projectId } = p;
+  useEffect(() => {
+    setShares(null);
+    setError("");
+    if (!user || !projectId) return;
+    let cancelled = false;
+    listShares(projectId)
+      .then((list) => !cancelled && setShares(list))
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setShares([]);
+        setError(e instanceof Error ? e.message : "Einladungen konnten nicht geladen werden.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, projectId]);
+
+  if (!user)
+    return (
+      <>
+        <p className="field-hint">
+          Zum Teilen brauchst du ein Konto. Danach lädst du andere per E-Mail-Adresse ein und ihr
+          arbeitet am selben Projekt.
+        </p>
+        <button className="primary-button full-width" onClick={p.onSignIn}>
+          <LogIn size={14} />
+          Anmelden oder registrieren
+        </button>
+      </>
+    );
+  if (!projectId)
+    return (
+      <>
+        <p className="field-hint">
+          Dieses Projekt liegt bisher nur in diesem Browser. Speichere es zuerst in der Cloud, dann
+          kannst du andere dazu einladen.
+        </p>
+        <button className="primary-button full-width" disabled={p.busy} onClick={p.onSaveToCloud}>
+          {p.busy ? <LoaderCircle size={14} className="animate-spin" /> : <CloudUpload size={14} />}
+          „{p.title}“ in der Cloud speichern
+        </button>
+      </>
+    );
+
+  const text = (address: string) =>
+    invitationText(
+      p.profile.display_name.trim() || user.email || "Jemand",
+      p.title,
+      address,
+      `${window.location.origin}/?einladung=1`,
+    );
+  const invite = async () => {
+    const checked = inviteEmail(
+      email,
+      user.email,
+      (shares ?? []).map((share) => share.email),
+    );
+    if ("error" in checked) {
+      setError(checked.error);
+      return;
+    }
+    setError("");
+    setWorking(true);
+    try {
+      const share = await addShare(projectId, checked.email);
+      setShares((list) => [...(list ?? []), share]);
+      setEmail("");
+      toast.success("Eingeladen. Schicke der Person jetzt die Einladung.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Einladen fehlgeschlagen.");
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  return (
+    <>
+      {p.owner ? (
+        <form
+          className="share-invite"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void invite();
+          }}
+        >
+          <input
+            className="field"
+            type="email"
+            required
+            aria-label="E-Mail-Adresse der Person"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            placeholder="name@beispiel.de"
+          />
+          <button className="primary-button" disabled={working || !email.trim()}>
+            {working ? <LoaderCircle size={14} className="animate-spin" /> : <Plus size={14} />}
+            Einladen
+          </button>
+        </form>
+      ) : (
+        <p className="field-hint">
+          Du bist zu diesem Projekt eingeladen. Nur die Person, der es gehört, kann weitere
+          einladen.
+        </p>
+      )}
+      {error && (
+        <p className="error-text" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="sidebar-section-label offer-label">MIT ZUGRIFF</div>
+      <ul className="project-list share-list">
+        {shares === null && <li className="project-empty">Wird geladen …</li>}
+        {shares?.length === 0 && <li className="project-empty">Noch niemand eingeladen.</li>}
+        {shares?.map((share) => (
+          <li key={share.id}>
+            <span className="share-email">{share.email}</span>
+            {p.owner && (
               <>
                 <button
-                  className="project-open"
-                  disabled={p.busy || project.id === p.activeId}
-                  onClick={() => p.onOpen(project.id)}
+                  className="icon-button"
+                  aria-label={`Einladung für ${share.email} kopieren`}
+                  title="Einladungstext kopieren"
+                  onClick={() =>
+                    void navigator.clipboard
+                      .writeText(text(share.email))
+                      .then(() => toast.success("Einladung kopiert"))
+                      .catch(() => toast.error("Kopieren nicht möglich. Bitte per E-Mail senden."))
+                  }
                 >
-                  <strong>{project.title}</strong>
-                  <span>
-                    {project.id === p.activeId ? "Geöffnet · " : ""}
-                    {date(project.updated_at)}
-                  </span>
+                  <Copy size={13} />
                 </button>
+                <a
+                  className="icon-button"
+                  aria-label={`Einladung an ${share.email} per E-Mail senden`}
+                  title="Im Mailprogramm öffnen"
+                  href={`mailto:${share.email}?subject=${encodeURIComponent(
+                    `Einladung zum Projekt „${p.title}“`,
+                  )}&body=${encodeURIComponent(text(share.email))}`}
+                >
+                  <Mail size={13} />
+                </a>
                 <button
                   className="icon-button"
-                  aria-label={`${project.title} umbenennen`}
-                  onClick={() => {
-                    setTitle(project.title);
-                    setEditing(project.id);
-                  }}
-                >
-                  <Pencil size={13} />
-                </button>
-                <button
-                  className="icon-button"
-                  aria-label={`${project.title} löschen`}
-                  onClick={() => setConfirm(project.id)}
+                  aria-label={`${share.email} entfernen`}
+                  title="Zugriff entfernen"
+                  onClick={() =>
+                    void removeShare(share.id)
+                      .then(() =>
+                        setShares((list) => (list ?? []).filter((s) => s.id !== share.id)),
+                      )
+                      .catch((e: unknown) =>
+                        setError(e instanceof Error ? e.message : "Entfernen fehlgeschlagen."),
+                      )
+                  }
                 >
                   <Trash2 size={13} />
                 </button>
@@ -320,12 +545,12 @@ function ProjectList(p: {
             )}
           </li>
         ))}
-        {!p.projects.length && <li className="project-empty">Noch keine Projekte in der Cloud.</li>}
       </ul>
-      <button className="primary-button full-width" disabled={p.busy} onClick={p.onCreate}>
-        {p.busy ? <LoaderCircle size={14} className="animate-spin" /> : <Plus size={14} />}
-        Neues Projekt
-      </button>
+      <p className="field-hint">
+        Eingeladene melden sich mit genau dieser E-Mail-Adresse an oder registrieren sich damit.
+        Danach finden sie das Projekt unter „Meine Projekte“ und eure Änderungen werden
+        zusammengeführt.
+      </p>
     </>
   );
 }
@@ -410,6 +635,8 @@ export function AccountDialogs(p: {
   profile: Profile;
   projects: CloudProjectMeta[];
   activeId: string | null;
+  owner: boolean;
+  onOpen: (dialog: Exclude<AccountDialog, null>) => void;
   busy: boolean;
   offer: boolean;
   localTitle: string;
@@ -424,13 +651,20 @@ export function AccountDialogs(p: {
   // The offer appears by itself after sign-in and gives way to any dialog the user opens.
   const kind = p.dialog ?? (p.offer && p.user ? "offer" : null);
   const titles = {
-    auth: ["Anmelden", "Mit einem Konto liegen deine Projekte in der Cloud und auf jedem Gerät bereit."],
+    auth: [
+      "Anmelden",
+      "Mit einem Konto liegen deine Projekte in der Cloud und auf jedem Gerät bereit.",
+    ],
     offer: [
       "Lokales Projekt in die Cloud?",
       "Du bist angemeldet. Was soll mit dem Projekt passieren, das gerade in diesem Browser geöffnet ist?",
     ],
-    projects: ["Meine Projekte", "Wechsle zwischen deinen Cloud-Projekten, lege neue an oder räume auf."],
+    projects: [
+      "Meine Projekte",
+      "Wechsle zwischen deinen Cloud-Projekten, lege neue an oder räume auf.",
+    ],
     profile: ["Profil", "Dein Name und Bild erscheinen oben rechts in der Kopfzeile."],
+    share: ["Projekt teilen", "Lade andere ein und arbeitet gemeinsam an diesem Projekt."],
   } as const;
   return (
     <Dialog
@@ -448,6 +682,8 @@ export function AccountDialogs(p: {
               <LogIn size={22} />
             ) : kind === "profile" ? (
               <UserRound size={22} />
+            ) : kind === "share" ? (
+              <Users size={22} />
             ) : kind === "offer" ? (
               <CloudUpload size={22} />
             ) : (
@@ -470,7 +706,9 @@ export function AccountDialogs(p: {
             </button>
             {p.projects.length > 0 && (
               <>
-                <div className="sidebar-section-label offer-label">ODER EIN CLOUD-PROJEKT ÖFFNEN</div>
+                <div className="sidebar-section-label offer-label">
+                  ODER EIN CLOUD-PROJEKT ÖFFNEN
+                </div>
                 <ul className="project-list">
                   {p.projects.slice(0, 5).map((project) => (
                     <li key={project.id}>
@@ -481,6 +719,7 @@ export function AccountDialogs(p: {
                       >
                         <strong>{project.title}</strong>
                         <span>
+                          {project.user_id !== p.user?.id ? "Mit dir geteilt · " : ""}
                           {new Date(project.updated_at).toLocaleString("de-DE", {
                             dateStyle: "medium",
                             timeStyle: "short",
@@ -502,6 +741,7 @@ export function AccountDialogs(p: {
         )}
         {kind === "projects" && p.user && (
           <ProjectList
+            userId={p.user.id}
             projects={p.projects}
             activeId={p.activeId}
             busy={p.busy}
@@ -509,6 +749,18 @@ export function AccountDialogs(p: {
             onCreate={p.onCreateProject}
             onRename={p.onRenameProject}
             onDelete={p.onDeleteProject}
+          />
+        )}
+        {kind === "share" && (
+          <ShareForm
+            user={p.user}
+            profile={p.profile}
+            projectId={p.activeId}
+            owner={p.owner}
+            title={p.localTitle}
+            busy={p.busy}
+            onSignIn={() => p.onOpen("auth")}
+            onSaveToCloud={p.onSaveLocal}
           />
         )}
         {kind === "profile" && p.user && (

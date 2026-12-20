@@ -12,10 +12,14 @@
 - [x] Keep the Gemini key saved in this browser only (never in the cloud).
 - [x] Tests for sign-in messages, cloud sync decisions and the browser-only Gemini key.
 - [ ] Import existing accounts and cloud projects from the previous app (waits on an export from the user).
+- [x] Share a cloud project: invite people by email, invited accounts edit the same project, changes merge and arrive live.
+- [x] Faster Gemini requests (no wasted retries, lighter streaming).
+- [x] More free AI providers with the visitor's own key (Groq, Cerebras, OpenRouter free models, Mistral), fastest first.
 
 ## Boundaries
 
-- Gemini needs a visitor-provided key. Provider behavior was checked using controlled streaming responses, not a paid live Gemini request.
+- Every AI provider needs a visitor-provided key. Provider behavior was checked using controlled streaming responses, not live requests; real answer times were not measured.
+- Invitations are not emailed by the app: the owner copies the invitation text or opens it in their own mail program. Two people editing the same lines at once keep their own version and get a notice; there are no live cursors.
 - "Forgot password" is not built. New accounts confirm their email before they are signed in.
 - Existing accounts and cloud projects from the previous app (molatex1.lovable.app) are not imported; waiting on an export.
 - Compilation is a browser approximation; full TeX Live and collaboration are not connected.
