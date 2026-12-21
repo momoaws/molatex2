@@ -28,6 +28,13 @@ describe("AI providers", () => {
     ).toEqual(["llama-3.1-8b-instant", "llama-3.3-70b-versatile"]);
   });
 
+  it("lists the DeepSeek chat model before the slower reasoning model", () => {
+    expect(chatModels("deepseek", [{ id: "deepseek-reasoner" }, { id: "deepseek-chat" }])).toEqual([
+      "deepseek-chat",
+      "deepseek-reasoner",
+    ]);
+  });
+
   it("sends one streaming request with the last 8 messages and a 2048 token cap", async () => {
     const calls: Array<{ url: string; body: Record<string, unknown>; auth: string | null }> = [];
     globalThis.fetch = async (url, init) => {

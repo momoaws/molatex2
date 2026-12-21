@@ -7,7 +7,7 @@ import {
   type Message,
 } from "./gemini";
 
-export type ProviderId = "gemini" | "groq" | "cerebras" | "openrouter" | "mistral";
+export type ProviderId = "gemini" | "groq" | "cerebras" | "openrouter" | "mistral" | "deepseek";
 
 type Provider = {
   label: string;
@@ -20,7 +20,7 @@ type Provider = {
   base?: string;
 };
 
-export const PROVIDER_IDS: ProviderId[] = ["groq", "cerebras", "gemini", "openrouter", "mistral"];
+export const PROVIDER_IDS: ProviderId[] = ["groq", "cerebras", "gemini", "openrouter", "mistral", "deepseek"];
 
 export const PROVIDERS: Record<ProviderId, Provider> = {
   groq: {
@@ -57,6 +57,13 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
     note: "Europäische Modelle von Mistral.",
     base: "https://api.mistral.ai/v1",
   },
+  deepseek: {
+    label: "DeepSeek",
+    company: "DeepSeek",
+    keyUrl: "https://platform.deepseek.com/api_keys",
+    note: "DeepSeeks eigene Modelle; das Chat-Modell steht vor dem langsameren Denkmodell.",
+    base: "https://api.deepseek.com",
+  },
 };
 
 export const isProvider = (value: unknown): value is ProviderId =>
@@ -64,6 +71,7 @@ export const isProvider = (value: unknown): value is ProviderId =>
 
 /** Small, fast chat models first; within a group the newest name first. */
 function speed(name: string): number {
+  if (/reason|thinking/i.test(name)) return -1;
   if (/instant|flash-lite|-8b|:8b|nano|small|mini|20b/i.test(name)) return 2;
   if (/flash|-32b|medium|haiku/i.test(name)) return 1;
   return 0;
