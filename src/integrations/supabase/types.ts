@@ -39,6 +39,64 @@ export type Database = {
         }
         Relationships: []
       }
+      project_comments: {
+        Row: {
+          author_id: string
+          author_name: string
+          body: string
+          created_at: string
+          file: string
+          id: string
+          line: number
+          parent_id: string | null
+          project_id: string
+          quote: string
+          resolved_at: string | null
+        }
+        ComputedFields: never
+        Insert: {
+          author_id?: string
+          author_name?: string
+          body: string
+          created_at?: string
+          file?: string
+          id?: string
+          line?: number
+          parent_id?: string | null
+          project_id: string
+          quote?: string
+          resolved_at?: string | null
+        }
+        Update: {
+          author_id?: string
+          author_name?: string
+          body?: string
+          created_at?: string
+          file?: string
+          id?: string
+          line?: number
+          parent_id?: string | null
+          project_id?: string
+          quote?: string
+          resolved_at?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "project_comments_parent_id_fkey"
+            columns: ["parent_id"]
+            isOneToOne: false
+            referencedRelation: "project_comments"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "project_comments_project_id_fkey"
+            columns: ["project_id"]
+            isOneToOne: false
+            referencedRelation: "projects"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       project_shares: {
         Row: {
           created_at: string
@@ -65,6 +123,48 @@ export type Database = {
         Relationships: [
           {
             foreignKeyName: "project_shares_project_id_fkey"
+            columns: ["project_id"]
+            isOneToOne: false
+            referencedRelation: "projects"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      project_versions: {
+        Row: {
+          author_name: string
+          created_at: string
+          created_by: string
+          files: NonNullable<Json>
+          id: string
+          label: string
+          project_id: string
+          title: string
+        }
+        ComputedFields: never
+        Insert: {
+          author_name?: string
+          created_at?: string
+          created_by?: string
+          files: NonNullable<Json>
+          id?: string
+          label?: string
+          project_id: string
+          title?: string
+        }
+        Update: {
+          author_name?: string
+          created_at?: string
+          created_by?: string
+          files?: NonNullable<Json>
+          id?: string
+          label?: string
+          project_id?: string
+          title?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "project_versions_project_id_fkey"
             columns: ["project_id"]
             isOneToOne: false
             referencedRelation: "projects"
@@ -116,6 +216,10 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
+      announce_presence: {
+        Args: { p_project: string; p_state: Json }
+        Returns: undefined
+      }
       owned_project_ids: { Args: Record<PropertyKey, never>; Returns: string[] }
       shared_project_ids: {
         Args: Record<PropertyKey, never>

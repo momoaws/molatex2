@@ -15,6 +15,11 @@
 - [x] Share a cloud project: invite people by email, invited accounts edit the same project, changes merge and arrive live.
 - [x] Faster Gemini requests (no wasted retries, lighter streaming).
 - [x] More free AI providers with the visitor's own key (Groq, Cerebras, OpenRouter free models, Mistral), fastest first.
+- [ ] Presence and live cursors in shared projects.
+- [ ] Margin comments with replies and resolve.
+- [ ] Version history with compare and restore.
+- [ ] Forgot password.
+- [ ] Invitation emails sent by the app (waits on the user setting up their own sender domain).
 
 ## Boundaries
 

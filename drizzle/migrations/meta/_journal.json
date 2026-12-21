@@ -15,6 +15,13 @@
       "when": 1797799049663,
       "tag": "0001_project_sharing",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797838154821,
+      "tag": "0002_collaboration_presence_comments_versions",
+      "breakpoints": true
     }
   ]
 }
